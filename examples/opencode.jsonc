@@ -1,0 +1,48 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // opencode-bot loads from its directory. "./opencode-bot" is relative to
+  // this config file; an absolute path such as "/home/you/opencode-bot" works
+  // too. When published to npm, use its name ("opencode-bot").
+  "plugins": [
+    {
+      "package": "./opencode-bot",
+      "options": {
+        // Seeds the auto-created "default" bot's display name. Further bots are
+        // created with /bot new, createBot RPC, or the Desktop New bot dialog.
+        "name": "Muse",
+        // Seeds the default bot's model: "provider/model" or
+        // "provider/model#variant". Leave null/unset to follow the chat
+        // session's model or OpenCode's current default model.
+        "model": "opencode-go/deepseek-v4.1-flash",
+        // Push notification when a background task finishes or fails
+        // (feature-detected; requires OpenCode 2.5+).
+        "notify": true,
+        // Per-run timeout in milliseconds (default 1800000 = 30 minutes).
+        "timeoutMs": 1800000,
+        // Routine scheduler / leader tick in milliseconds (default 15000).
+        // The leader lease TTL is max(30s, 2 * tickMs).
+        "tickMs": 15000,
+        // Maximum stored tasks; oldest finished tasks are pruned (default 100).
+        "maxTasks": 100,
+        // Compact a bot chat at this fraction of the model window (0..1;
+        // 0 disables; default 0.65).
+        "compactAtPercent": 0.65,
+        // Compact a bot chat when the active context reaches this many
+        // messages (0 disables; default 80).
+        "compactAtMessages": 80,
+        // Auto-capture direct chat prompts, compaction summaries and task
+        // outcomes as persistent memory observations (leader-gated; default
+        // true). Manual /bot remember and bot_remember always work.
+        "memoryCapture": true,
+        // UTF-8 byte budget for the bot.memory digest session instruction
+        // (clamped 500..8000; default 3000).
+        "memoryDigestBytes": 3000,
+        // Maximum observations per memory bucket (bot or shared); oldest
+        // non-pinned observations are pruned first (clamped 10..5000;
+        // default 300).
+        "memoryMaxObservations": 300
+      }
+    }
+  ]
+}

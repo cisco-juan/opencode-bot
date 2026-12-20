@@ -1,0 +1,14 @@
+{
+  "name": "opencode-bot-gui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode Desktop GUI part of opencode-bot: a multi-server Bots dashboard.",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.6",
+    "typescript": "latest"
+  }
+}

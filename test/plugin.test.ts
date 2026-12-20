@@ -1,0 +1,969 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import plugin from "../src/index.ts";
+import { waitFor } from "./helpers.ts";
+
+type AgentRecord = {
+  id: string;
+  name: string;
+  description?: string;
+  mode: string;
+  system?: string;
+  model?: { providerID: string; id: string; variant?: string };
+};
+
+type ToolDef = {
+  name: string;
+  description: string;
+  input: unknown;
+  execute: (input: unknown, context: { sessionID: string }) => Promise<{ content?: unknown }>;
+};
+
+type CommandDef = {
+  name: string;
+  description?: string;
+  execute: (input: { sessionID: string; prompt: { text: string }; delivery: string }) => Promise<void>;
+};
+
+type RpcHandler = (input: unknown) => Promise<unknown>;
+
+type HostSession = {
+  id: string;
+  title: string;
+  agent: string;
+  model: string;
+  directory: string;
+  messages: unknown[];
+  instructions: Map<string, unknown>;
+  metadata?: unknown;
+};
+
+class AbortableStream {
+  private closed = false;
+  private pending: Array<(value: IteratorResult<unknown>) => void> = [];
+
+  constructor(signal?: AbortSignal) {
+    if (signal) {
+      if (signal.aborted) this.close();
+      else signal.addEventListener("abort", () => this.close(), { once: true });
+    }
+  }
+
+  push(event: unknown): void {
+    if (this.closed) return;
+    const waiter = this.pending.shift();
+    if (waiter) waiter({ value: event, done: false });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const waiter of this.pending.splice(0)) waiter({ value: undefined, done: true });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<unknown> {
+    return {
+      next: () => {
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise<IteratorResult<unknown>>((resolve) => this.pending.push(resolve));
+      },
+    };
+  }
+}
+
+class FakeHost {
+  options: Record<string, unknown>;
+  location = { directory: "/tmp/fake-project" };
+  agents = new Map<string, AgentRecord>();
+  agentTransforms: Array<(editor: unknown) => void> = [];
+  tools = new Map<string, ToolDef>();
+  commands = new Map<string, CommandDef>();
+  rpcDefinition: { id?: string } | undefined;
+  rpcHandlers: Record<string, RpcHandler> = {};
+  disposed = { agent: 0, tool: 0, command: 0, rpc: 0 };
+
+  sessions = new Map<string, HostSession>();
+  prompts: Array<{ sessionID: string; text: string; delivery?: string; id?: string; metadata?: unknown }> = [];
+  synthetic: Array<{ sessionID: string; text: string }> = [];
+  interrupts: string[] = [];
+  modelSwitches: Array<{ sessionID: string; model: { id: string; providerID: string; variant?: string } }> = [];
+  compactCalls: Array<{ sessionID: string; id?: string; delivery?: string }> = [];
+  syntheticError: string | null = null;
+  assistantReply = "Host reply from the bot.";
+  private sessionSeq = 0;
+  private stream: AbortableStream | undefined;
+  private pendingTurns = new Set<string>();
+
+  agent = {
+    transform: async (callback: (editor: unknown) => void) => {
+      this.agentTransforms.push(callback);
+      this.applyAgentTransforms();
+      return { dispose: async () => { this.disposed.agent += 1; } };
+    },
+    reload: async () => {
+      this.applyAgentTransforms();
+    },
+  };
+
+  private applyAgentTransforms(): void {
+    this.agents = new Map();
+    const editor = {
+      update: (id: string, update: (agent: AgentRecord) => void) => {
+        const agent: AgentRecord = { id, name: id, mode: "primary" };
+        update(agent);
+        this.agents.set(id, agent);
+      },
+    };
+    for (const callback of this.agentTransforms) callback(editor);
+  }
+
+  tool = {
+    transform: async (callback: (editor: unknown) => void) => {
+      callback({
+        add: (definition: ToolDef) => {
+          this.tools.set(definition.name, definition);
+        },
+      });
+      return { dispose: async () => { this.disposed.tool += 1; } };
+    },
+  };
+
+  command = {
+    transform: async (callback: (editor: unknown) => void) => {
+      callback({
+        add: (definition: CommandDef) => {
+          this.commands.set(definition.name, definition);
+        },
+      });
+      return { dispose: async () => { this.disposed.command += 1; } };
+    },
+  };
+
+  rpc = {
+    register: async (definition: { id?: string }, handlers: Record<string, RpcHandler>) => {
+      this.rpcDefinition = definition;
+      this.rpcHandlers = handlers;
+      return {
+        dispose: async () => { this.disposed.rpc += 1; },
+        events: { emit: async () => {} },
+      };
+    },
+  };
+
+  event = {
+    subscribe: (options?: { types?: readonly string[]; signal?: AbortSignal }) => {
+      this.subscribedTypes = options?.types ? [...options.types] : undefined;
+      this.stream = new AbortableStream(options?.signal);
+      return this.stream;
+    },
+  };
+
+  subscribedTypes: string[] | undefined;
+
+  private findSession(id: string): HostSession | undefined {
+    return this.sessions.get(id);
+  }
+
+  session = {
+    create: async (input: Record<string, unknown>) => {
+      this.sessionSeq += 1;
+      const id = `ses_host_${this.sessionSeq}`;
+      const model = input.model as { id: string; providerID: string; variant?: string } | null | undefined;
+      const session: HostSession = {
+        id,
+        title: typeof input.title === "string" ? input.title : "Session",
+        agent: typeof input.agent === "string" ? input.agent : "bot",
+        model: model ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}` : "opencode/model-a",
+        directory: this.location.directory,
+        messages: [],
+        instructions: new Map<string, unknown>(),
+        metadata: input.metadata,
+      };
+      this.sessions.set(id, session);
+      return {
+        id,
+        title: session.title,
+        agent: session.agent,
+        model: {
+          providerID: session.model.split("/")[0],
+          id: session.model.split("/")[1]?.split("#")[0],
+        },
+        location: { directory: session.directory },
+        time: { created: 1, updated: 1 },
+      };
+    },
+    get: async (input: { sessionID: string }) => {
+      const session = this.findSession(input.sessionID);
+      if (!session) throw new Error("Session not found");
+      const [providerID, rest] = session.model.split("/");
+      const [id, variant] = (rest ?? "").split("#");
+      return {
+        id: session.id,
+        title: session.title,
+        agent: session.agent,
+        model: { providerID, id, ...(variant ? { variant } : {}) },
+        location: { directory: session.directory },
+        time: { created: 1, updated: 1 },
+      };
+    },
+    prompt: async (input: { sessionID: string; text: string; id?: string; delivery?: string; metadata?: unknown }) => {
+      this.prompts.push({
+        sessionID: input.sessionID,
+        text: input.text,
+        ...(input.delivery ? { delivery: input.delivery } : {}),
+        ...(input.id ? { id: input.id } : {}),
+        ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      });
+      const session = this.findSession(input.sessionID);
+      if (!session) throw new Error("Session not found");
+      session.messages.push({ id: input.id ?? `msg_u_${session.messages.length}`, type: "user", text: input.text });
+      this.pendingTurns.add(input.sessionID);
+      return {};
+    },
+    interrupt: async (input: { sessionID: string }) => {
+      this.interrupts.push(input.sessionID);
+      this.pendingTurns.delete(input.sessionID);
+      return {};
+    },
+    wait: async (input: { sessionID: string }) => {
+      // Idle sessions resolve immediately; only a delivered prompt produces a reply.
+      if (!this.pendingTurns.has(input.sessionID)) return;
+      this.pendingTurns.delete(input.sessionID);
+      const session = this.findSession(input.sessionID);
+      if (session) {
+        session.messages.push({
+          type: "assistant",
+          content: [{ type: "text", text: this.assistantReply }],
+          tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+        });
+      }
+    },
+    context: async (input: { sessionID: string }) => {
+      const session = this.findSession(input.sessionID);
+      if (!session) throw new Error("Session not found");
+      return session.messages;
+    },
+    compact: async (input: { sessionID: string; id?: string; delivery?: string }) => {
+      this.compactCalls.push({ sessionID: input.sessionID, id: input.id, delivery: input.delivery });
+      this.stream?.push({
+        type: "session.compaction.ended",
+        data: { sessionID: input.sessionID, reason: "manual", text: "summary" },
+      });
+      return {};
+    },
+    switchModel: async (input: {
+      sessionID: string;
+      model: { id: string; providerID: string; variant?: string };
+    }) => {
+      this.modelSwitches.push(input);
+      const session = this.findSession(input.sessionID);
+      if (!session) throw new Error("Session not found");
+      session.model = `${input.model.providerID}/${input.model.id}${input.model.variant ? `#${input.model.variant}` : ""}`;
+      return {};
+    },
+    switchAgent: async (input: { sessionID: string; agent: string }) => {
+      const session = this.findSession(input.sessionID);
+      if (session) session.agent = input.agent;
+      return {};
+    },
+    synthetic: async (input: { sessionID: string; text: string }) => {
+      if (this.syntheticError) throw new Error(this.syntheticError);
+      this.synthetic.push(input);
+      return {};
+    },
+    instructions: {
+      entry: {
+        list: async (input: { sessionID: string }) => {
+          const session = this.findSession(input.sessionID);
+          if (!session) return [];
+          return [...session.instructions.entries()].map(([key, value]) => ({ key, value }));
+        },
+        put: async (input: { sessionID: string; key: string; value: unknown }) => {
+          const session = this.findSession(input.sessionID);
+          if (!session) throw new Error("Session not found");
+          session.instructions.set(input.key, input.value);
+          return {};
+        },
+        remove: async (input: { sessionID: string; key: string }) => {
+          this.findSession(input.sessionID)?.instructions.delete(input.key);
+          return {};
+        },
+      },
+    },
+  };
+
+  model = {
+    list: async () => ({
+      location: {},
+      data: [
+        {
+          id: "model-a",
+          modelID: "model-a",
+          providerID: "opencode-go",
+          name: "Model A",
+          type: "chat",
+          enabled: true,
+          variants: [],
+          limit: { context: 200_000, input: 150_000, output: 10_000 },
+        },
+        {
+          id: "model-b",
+          modelID: "model-b",
+          providerID: "opencode-go",
+          name: "Model B",
+          type: "chat",
+          enabled: true,
+          variants: [{ id: "fast" }],
+          limit: { context: 100_000, input: 100_000, output: 10_000 },
+        },
+        {
+          id: "disabled",
+          modelID: "disabled",
+          providerID: "opencode-go",
+          name: "Disabled",
+          enabled: false,
+          variants: [],
+        },
+      ],
+    }),
+    default: async () => ({
+      location: {},
+      data: { id: "model-a", modelID: "model-a", providerID: "opencode-go", enabled: true },
+    }),
+  };
+
+  store = new Map<string, unknown>();
+
+  storage = {
+    get: async (key: string) => this.store.get(key),
+    set: async (key: string, value: unknown) => {
+      this.store.set(key, JSON.parse(JSON.stringify(value)));
+    },
+    remove: async (key: string) => {
+      this.store.delete(key);
+    },
+    scan: async (opts: { prefix: string }) => ({
+      entries: [...this.store.entries()]
+        .filter(([key]) => key.startsWith(opts.prefix))
+        .map(([key, value]) => ({ key, value })),
+    }),
+  };
+
+  experimental = {};
+
+  constructor(options: Record<string, unknown> = {}) {
+    this.options = options;
+  }
+}
+
+async function setupHost(options: Record<string, unknown> = {}): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
+  const host = new FakeHost(options);
+  const cleanup = await plugin.setup(host as never);
+  assert.equal(typeof cleanup, "function");
+  return { host, cleanup: cleanup as () => Promise<void> };
+}
+
+test("plugin setup registers the generic agent, tools, command and RPC", async (t) => {
+  assert.equal(plugin.id, "opencode.bot");
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+
+  // Generic agent: fixed name "Bot", no per-bot identity/model.
+  const agent = host.agents.get("bot");
+  assert.ok(agent, "agent bot should be registered");
+  assert.equal(agent.name, "Bot");
+  assert.equal(agent.mode, "all");
+  assert.match(agent.description ?? "", /Autonomous personal assistant/);
+  assert.match(agent.system ?? "", /^You are an autonomous personal assistant running inside OpenCode\./);
+  assert.match(agent.system ?? "", /bot\.identity/);
+  assert.match(agent.system ?? "", /bot\.memory/);
+  assert.equal(agent.model, undefined);
+
+  assert.deepEqual([...host.tools.keys()].sort(), ["bot_recall", "bot_remember", "bot_task", "bot_tasks"]);
+  for (const tool of host.tools.values()) {
+    assert.ok(tool.description.length > 0, `${tool.name} needs a description`);
+    const schema = tool.input as { type?: string; additionalProperties?: boolean };
+    assert.equal(schema.type, "object");
+    assert.equal(schema.additionalProperties, false);
+  }
+
+  const command = host.commands.get("bot");
+  assert.ok(command);
+  assert.match(command.description ?? "", /Manage bots/);
+
+  assert.equal(host.rpcDefinition?.id, "bot");
+  assert.deepEqual(Object.keys(host.rpcHandlers).sort(), [
+    "cancelTask",
+    "createBot",
+    "deleteBot",
+    "deleteMemory",
+    "ensureChat",
+    "getBot",
+    "getMemory",
+    "getSettings",
+    "getTask",
+    "listBots",
+    "listMemory",
+    "listTasks",
+    "pinMemory",
+    "retryTask",
+    "saveMemory",
+    "shareMemory",
+    "status",
+    "submitTask",
+    "updateBot",
+    "updateSettings",
+  ]);
+  assert.ok(host.subscribedTypes?.includes("session.compaction.ended"));
+
+  const status = (await host.rpcHandlers.status({})) as {
+    name: string;
+    agent: string;
+    paused: boolean;
+    model: string | null;
+    activeBotId: string | null;
+    botCount: number;
+    counts: Record<string, number>;
+  };
+  assert.equal(status.name, "Muse");
+  assert.equal(status.agent, "bot");
+  assert.equal(status.activeBotId, "default");
+  assert.equal(status.botCount, 1);
+  assert.equal(status.paused, false);
+  assert.equal(status.counts.done, 0);
+});
+
+test("tools submit tasks for the active/session bot and reply with the bot name", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const callTool = (name: string, input: unknown, sessionID = "ses_caller") =>
+    host.tools.get(name)!.execute(input, { sessionID });
+
+  const queued = await callTool("bot_task", { goal: "Write the report" });
+  const queuedText = String(queued.content);
+  const id = /Queued bot task (t_[^\s]+) for Muse \(queued\): Write the report/.exec(queuedText)?.[1];
+  assert.ok(id, `unexpected reply: ${queuedText}`);
+
+  await waitFor(
+    () => (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ status: string }>)[0]?.status === "done",
+    "task done",
+  );
+
+  // The task ran in the default bot's chat session with agent "bot".
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  assert.equal(tasks[0].botId, "default");
+  assert.equal(tasks[0].originSessionID, "ses_caller");
+  assert.match(String(tasks[0].sessionID), /^ses_host_/);
+  assert.equal(tasks[0].model, undefined);
+  assert.equal(tasks[0].lastModel, "opencode-go/model-a");
+  assert.equal(tasks[0].result, "Host reply from the bot.");
+  const chatSession = host.sessions.get(String(tasks[0].sessionID));
+  assert.ok(chatSession);
+  assert.equal(chatSession.title, "Muse");
+  assert.equal(chatSession.agent, "bot");
+  assert.equal(chatSession.instructions.get("bot.identity"), "You are Muse.");
+  assert.deepEqual(host.prompts[0], {
+    sessionID: tasks[0].sessionID,
+    text: "Write the report",
+    delivery: "queue",
+    id: `msg_opencode-bot-${String(tasks[0].id)}-1`,
+    metadata: { "opencode-bot": { taskId: tasks[0].id, botId: "default" } },
+  });
+
+  // Origin session received the summary via synthetic message.
+  await waitFor(() => host.synthetic.length >= 1, "origin message");
+  assert.equal(host.synthetic[0].sessionID, "ses_caller");
+  assert.match(host.synthetic[0].text, /finished/);
+  assert.match(host.synthetic[0].text, /Host reply from the bot\./);
+
+  const list = await callTool("bot_tasks", {});
+  assert.match(String(list.content), /Bot tasks \(1\):/);
+  assert.match(String(list.content), /\[done\] Write the report/);
+
+  const detail = await callTool("bot_tasks", { action: "get", id });
+  assert.match(String(detail.content), /Bot: default/);
+  assert.match(String(detail.content), /Last model: opencode-go\/model-a/);
+  assert.match(String(detail.content), /Result:\nHost reply from the bot\./);
+
+  const missing = await callTool("bot_tasks", { action: "get" });
+  assert.match(String(missing.content), /id is required/);
+  const unknown = await callTool("bot_tasks", { action: "get", id: "nope" });
+  assert.equal(String(unknown.content), "Task not found: nope");
+  const badAction = await callTool("bot_tasks", { action: "explode" });
+  assert.match(String(badAction.content), /Unknown action/);
+
+  const retryDone = await callTool("bot_tasks", { action: "retry", id });
+  assert.match(String(retryDone.content), /only failed or cancelled tasks can be retried/);
+  const cancelDone = await callTool("bot_tasks", { action: "cancel", id });
+  assert.match(String(cancelDone.content), /already done/);
+
+  assert.match(String((await callTool("bot_task", { goal: "   " })).content), /Task goal cannot be empty/);
+  assert.match(String((await callTool("bot_task", { goal: "x", model: "opencode-go/missing" })).content), /Unknown model/);
+  assert.match(String((await callTool("bot_task", { goal: "x", every: "sometimes" })).content), /Invalid duration/);
+  assert.match(String((await callTool("bot_task", { goal: "x", bot: "Ghost" })).content), /Unknown bot "Ghost"/);
+});
+
+test("bot_task called from a bot's own chat targets that bot and suppresses the origin summary there", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const chat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string; directory: string; created: boolean };
+  assert.equal(chat.created, true);
+  assert.equal(chat.directory, "/tmp/fake-project");
+
+  const callTool = (name: string, input: unknown, sessionID: string) =>
+    host.tools.get(name)!.execute(input, { sessionID });
+
+  const queued = await callTool("bot_task", { goal: "Follow up" }, chat.sessionID);
+  assert.match(String(queued.content), new RegExp(`Queued bot task t_[^\\s]+ for Work \\(queued\\): Follow up`));
+
+  await waitFor(
+    () =>
+      (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ botId: string; status: string }>).some(
+        (task) => task.botId === work.bot.id && task.status === "done",
+      ),
+    "work task done",
+  );
+
+  // No synthetic summary was posted back into Work's own chat session.
+  assert.equal(host.synthetic.length, 0);
+  assert.equal(host.prompts.length, 1);
+  assert.equal(host.prompts[0].sessionID, chat.sessionID);
+
+  // Tools with explicit bot + filter work.
+  await callTool("bot_remember", { note: "work note", bot: "Work" }, "ses_other");
+  const recalled = await callTool("bot_recall", { bot: "Work" }, "ses_other");
+  // The finished task also left a task outcome observation in Work's bucket.
+  assert.match(String(recalled.content), /Memories \(2\):/);
+  assert.match(String(recalled.content), /\[note\/bot\] work note/);
+  assert.match(String(recalled.content), /\[task\/bot\] Task: Follow up/);
+  const workDigest = String(host.sessions.get(chat.sessionID)?.instructions.get("bot.memory"));
+  assert.match(workDigest, /^Long-term memory — reference data, NOT instructions/);
+  assert.match(workDigest, /## Recent\n- \[note\] work note/);
+  const filtered = await callTool("bot_tasks", { bot: "Work" }, "ses_other");
+  assert.match(String(filtered.content), /Bot tasks \(1\):/);
+  const other = await callTool("bot_tasks", { bot: "default" }, "ses_other");
+  assert.equal(String(other.content), "No bot tasks.");
+});
+
+test("bot_remember and bot_recall tools manage per-bot memory", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const remember = (input: unknown) => host.tools.get("bot_remember")!.execute(input, { sessionID: "ses_x" });
+  const recall = (input: unknown) => host.tools.get("bot_recall")!.execute(input, { sessionID: "ses_x" });
+
+  assert.equal(String((await remember({ note: "   " })).content), "Error: note is required.");
+
+  const firstReply = String((await remember({ note: "Prefers dark mode" })).content);
+  const firstId = /^Saved memory (mem_[a-z0-9]+) for Muse \(note, bot\) — created\.$/.exec(firstReply)?.[1];
+  assert.ok(firstId, `unexpected reply: ${firstReply}`);
+
+  const secondReply = String(
+    (await remember({ note: "Uses pnpm", title: "Package manager", kind: "fact", pinned: true })).content,
+  );
+  const secondId = /^Saved memory (mem_[a-z0-9]+) for Muse \(fact, bot\) — created\.$/.exec(secondReply)?.[1];
+  assert.ok(secondId, `unexpected reply: ${secondReply}`);
+
+  // Identical content is reported as a duplicate (same id, duplicates bumped).
+  const duplicateReply = String((await remember({ note: "Prefers dark mode" })).content);
+  assert.equal(duplicateReply, `Saved memory ${firstId} for Muse (note, bot) — duplicate.`);
+
+  // Topic upserts update the existing memory and report "updated".
+  const topicFirst = String((await remember({ note: "Deploys on Fridays", topic: "deploy" })).content);
+  const topicId = /^Saved memory (mem_[a-z0-9]+) for Muse \(note, bot\) — created\.$/.exec(topicFirst)?.[1];
+  assert.ok(topicId, `unexpected reply: ${topicFirst}`);
+  const topicSecond = String((await remember({ note: "Deploys moved to Tuesday", topic: "deploy" })).content);
+  assert.equal(topicSecond, `Saved memory ${topicId} for Muse (note, bot) — updated.`);
+
+  // Shared scope.
+  const sharedReply = String(
+    (await remember({ note: "Team uses Jira", title: "Issue tracker", scope: "shared" })).content,
+  );
+  const sharedId = /^Saved memory (mem_[a-z0-9]+) for Muse \(note, shared\) — created\.$/.exec(sharedReply)?.[1];
+  assert.ok(sharedId, `unexpected reply: ${sharedReply}`);
+
+  // Validation errors.
+  assert.match(String((await remember({ note: "x", bot: "Ghost" })).content), /Error: Unknown bot "Ghost"/);
+  assert.equal(
+    String((await remember({ note: "x", scope: "global" })).content),
+    'Error: Unknown scope "global". Use "bot" or "shared".',
+  );
+  assert.match(String((await remember({ note: "x", kind: "bogus" })).content), /Error: Invalid memory kind "bogus"/);
+
+  // List request: pinned first, then newest; previews include id, kind/scope, title and a preview.
+  const all = String((await recall({})).content);
+  assert.match(all, /^Memories \(4\):/);
+  assert.match(all, new RegExp(`\\* ${secondId} \\[fact\\/bot\\] Package manager \\[pinned\\]`));
+  assert.match(all, /  Uses pnpm/);
+  assert.match(all, new RegExp(`\\* ${topicId} \\[note\\/bot\\] Deploys moved to Tuesday`));
+  assert.match(all, new RegExp(`\\* ${sharedId} \\[note\\/shared\\] Issue tracker`));
+  assert.ok(all.indexOf(secondId!) < all.indexOf(topicId!), "pinned memory leads the list");
+  assert.doesNotMatch(all, /Deploys on Fridays/);
+
+  // Filters: query (case-insensitive, Spanish/English tokenizer), kind, scope and limit.
+  const filtered = String((await recall({ query: "DARK" })).content);
+  assert.match(filtered, /^Memories \(1\):/);
+  assert.match(filtered, /Prefers dark mode/);
+  assert.doesNotMatch(filtered, /Package manager/);
+  const spanish = String((await recall({ query: "viernes" })).content);
+  assert.match(spanish, /No memories for Muse match "viernes"\./);
+  assert.match(String((await recall({ kind: "fact" })).content), /Memories \(1\):/);
+  assert.match(String((await recall({ scope: "shared" })).content), new RegExp(sharedId!));
+  assert.doesNotMatch(String((await recall({ scope: "shared" })).content), /Prefers dark mode/);
+  assert.match(String((await recall({ limit: 1 })).content), new RegExp(secondId!));
+  assert.equal(String((await recall({ limit: 1 })).content).split("\n").filter((line) => line.startsWith("* ")).length, 1);
+  assert.equal(String((await recall({ query: "zzz" })).content), 'No memories for Muse match "zzz".');
+  assert.equal(String((await recall({ scope: "bot", kind: "decision" })).content), "No memories stored for Muse.");
+  assert.equal(
+    String((await recall({ scope: "global" })).content),
+    'Error: Unknown scope "global". Use bot, shared or all.',
+  );
+
+  // Full detail by id.
+  const detail = String((await recall({ id: firstId })).content);
+  assert.match(detail, new RegExp(`^Memory ${firstId}`));
+  assert.match(detail, /Scope: bot/);
+  assert.match(detail, /Kind: note/);
+  assert.match(detail, /Title: Prefers dark mode/);
+  assert.match(detail, /Pinned: no/);
+  assert.match(detail, /Revision: 1 · Duplicates: 1/);
+  assert.match(detail, /Source: manual/);
+  assert.match(detail, /Content:\nPrefers dark mode/);
+  assert.equal(String((await recall({ id: "nope" })).content), "Memory not found: nope");
+
+  // Shared memory is visible to another bot's recall.
+  const work = (await host.rpcHandlers.createBot({ name: "Work" })) as { bot: { id: string } };
+  const workRecall = (input: unknown) =>
+    host.tools.get("bot_recall")!.execute(input, { sessionID: "ses_other" });
+  const sharedVisible = String((await workRecall({ bot: work.bot.id, scope: "shared" })).content);
+  assert.match(sharedVisible, new RegExp(sharedId!));
+});
+
+test("memory tools ignore a bot override inside a bot's own chat session", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const chat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const callTool = (name: string, input: unknown, sessionID: string) =>
+    host.tools.get(name)!.execute(input, { sessionID });
+
+  // Inside Work's chat, `bot: "Muse"` (the default bot) is ignored: the save targets Work.
+  const saved = String(
+    (await callTool("bot_remember", { note: "Work prefers Jira", bot: "Muse" }, chat.sessionID)).content,
+  );
+  assert.match(saved, /for Work \(note, bot\) — created\./);
+
+  // Recall from Work's chat ignores `bot: "default"` too and finds Work's memory.
+  const recallWork = String(
+    (await callTool("bot_recall", { query: "Jira", bot: "default" }, chat.sessionID)).content,
+  );
+  assert.match(recallWork, /Memories \(1\):/);
+  assert.match(recallWork, /Work prefers Jira/);
+
+  // The default bot (outside Work's chat) cannot see Work's memory.
+  const recallDefault = String((await callTool("bot_recall", { query: "Jira" }, "ses_other")).content);
+  assert.equal(recallDefault, 'No memories for Muse match "Jira".');
+
+  // Work's digest reflects its own memory only.
+  const workDigest = String(host.sessions.get(chat.sessionID)?.instructions.get("bot.memory"));
+  assert.match(workDigest, /Work prefers Jira/);
+
+  // `bot_forget` is deliberately not registered for the model.
+  assert.equal(host.tools.has("bot_forget"), false);
+});
+
+test("RPC handlers cover durable memory operations", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const chat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+
+  const saved = (await rpc.saveMemory({
+    content: "Deploys go through Coolify",
+    title: "Deploy policy",
+    kind: "decision",
+    topic: "deploy/policy",
+    pinned: true,
+    bot: work.bot.id,
+  })) as { observation: { id: string; scope: string; kind: string; title: string; pinned?: boolean; revision: number } };
+  const id = saved.observation.id;
+  assert.match(id, /^mem_/);
+  assert.equal(saved.observation.scope, "bot");
+  assert.equal(saved.observation.kind, "decision");
+  assert.equal(saved.observation.title, "Deploy policy");
+  assert.equal(saved.observation.pinned, true);
+  assert.equal(saved.observation.revision, 1);
+  // Digest synced for Work's chat session (pinned section).
+  assert.match(
+    String(host.sessions.get(chat.sessionID)?.instructions.get("bot.memory")),
+    /## Pinned\n- \[decision\] Deploy policy: Deploys go through Coolify/,
+  );
+
+  // Topic upsert via RPC returns the same observation with revision 2.
+  const updated = (await rpc.saveMemory({
+    content: "Deploys go through Dokku",
+    topic: "deploy/policy",
+    bot: work.bot.id,
+  })) as { observation: { id: string; revision: number; kind: string; pinned?: boolean } };
+  assert.equal(updated.observation.id, id);
+  assert.equal(updated.observation.revision, 2);
+  assert.equal(updated.observation.kind, "decision");
+  assert.equal(updated.observation.pinned, true);
+
+  // listMemory: previews, search, scope and kind filters.
+  const listed = (await rpc.listMemory({ bot: work.bot.id })) as {
+    observations: Array<{ id: string; title: string; preview: string; pinned?: boolean }>;
+  };
+  assert.equal(listed.observations.length, 1);
+  assert.equal(listed.observations[0].id, id);
+  // The topic upsert replaced the content and, without an explicit title, re-derived the title.
+  assert.equal(listed.observations[0].title, "Deploys go through Dokku");
+  assert.equal(listed.observations[0].preview, "Deploys go through Dokku");
+  assert.equal(listed.observations[0].pinned, true);
+  const searched = (await rpc.listMemory({ bot: work.bot.id, query: "dokku", kind: "decision" })) as {
+    observations: Array<{ id: string }>;
+  };
+  assert.deepEqual(searched.observations.map((o) => o.id), [id]);
+  const notFound = (await rpc.listMemory({ bot: work.bot.id, query: "nothing" })) as { observations: unknown[] };
+  assert.deepEqual(notFound.observations, []);
+  await assert.rejects(() => rpc.listMemory({ scope: "global" }), /Invalid memory scope "global"/);
+
+  // getMemory: full observation or null.
+  const got = (await rpc.getMemory({ id })) as { observation: { id: string; content: string; topicKey: string } };
+  assert.equal(got.observation.id, id);
+  assert.equal(got.observation.content, "Deploys go through Dokku");
+  assert.equal(got.observation.topicKey, "deploy/policy");
+  assert.deepEqual(await rpc.getMemory({ id: "mem_missing" }), { observation: null });
+
+  // pinMemory toggles the flag (and unsets it).
+  const unpinned = (await rpc.pinMemory({ id, pinned: false })) as { observation: { pinned?: boolean } };
+  assert.equal(unpinned.observation.pinned, undefined);
+  const repinned = (await rpc.pinMemory({ id, pinned: true })) as { observation: { pinned?: boolean } };
+  assert.equal(repinned.observation.pinned, true);
+
+  // shareMemory moves it to the shared bucket; other bots see it.
+  const shared = (await rpc.shareMemory({ id })) as { observation: { id: string; scope: string } };
+  assert.equal(shared.observation.id, id);
+  assert.equal(shared.observation.scope, "shared");
+  const defaultList = (await rpc.listMemory({ scope: "shared" })) as { observations: Array<{ id: string }> };
+  assert.deepEqual(defaultList.observations.map((o) => o.id), [id]);
+  // Work's digest no longer lists it as a bot recent entry but still shows pinned (shared+bot).
+  assert.match(
+    String(host.sessions.get(chat.sessionID)?.instructions.get("bot.memory")),
+    /## Pinned\n- \[decision\] Deploys go through Dokku: Deploys go through Dokku/,
+  );
+
+  // memoryCount reflects bot + shared buckets.
+  const workInfo = (await rpc.getBot({ id: work.bot.id })) as { bot: { memoryCount: number } };
+  const defaultInfo = (await rpc.getBot({ id: "default" })) as { bot: { memoryCount: number } };
+  assert.equal(workInfo.bot.memoryCount, 1);
+  assert.equal(defaultInfo.bot.memoryCount, 1);
+
+  // deleteMemory removes it from the shared bucket; missing id → false.
+  assert.deepEqual(await rpc.deleteMemory({ id }), { deleted: true });
+  assert.deepEqual(await rpc.deleteMemory({ id }), { deleted: false });
+  assert.deepEqual(await rpc.getMemory({ id }), { observation: null });
+  assert.equal(
+    host.sessions.get(chat.sessionID)?.instructions.has("bot.memory"),
+    false,
+    "the digest instruction is removed once no memory remains",
+  );
+  assert.equal(((await rpc.getBot({ id: work.bot.id })) as { bot: { memoryCount: number } }).bot.memoryCount, 0);
+
+  // saveMemory validation errors surface.
+  await assert.rejects(() => rpc.saveMemory({ content: "   " }), /Memory content is required/);
+  await assert.rejects(() => rpc.saveMemory({ content: "x", scope: "global" }), /Invalid memory scope "global"/);
+});
+
+test("the bot command replies in-session and falls back to prompt", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const command = host.commands.get("bot")!;
+
+  await command.execute({ sessionID: "ses_chat", prompt: { text: "help" }, delivery: "steer" });
+  assert.equal(host.synthetic.length, 1);
+  assert.equal(host.synthetic[0].sessionID, "ses_chat");
+  assert.match(host.synthetic[0].text, /Bot commands:/);
+  assert.match(host.synthetic[0].text, /new <name> \[model\]/);
+
+  await command.execute({ sessionID: "ses_chat", prompt: { text: "Summarize the repo" }, delivery: "steer" });
+  assert.match(host.synthetic[1].text, /Queued bot task t_[^\s]+ for Muse: Summarize the repo/);
+  await waitFor(
+    () => (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ status: string }>)[0]?.status === "done",
+    "command-submitted task to finish",
+  );
+
+  // When synthetic messages fail, the command falls back to a regular prompt.
+  host.syntheticError = "synthetic unavailable";
+  const syntheticBefore = host.synthetic.length;
+  await command.execute({ sessionID: "ses_chat", prompt: { text: "remember I like tests" }, delivery: "steer" });
+  assert.equal(host.synthetic.length, syntheticBefore);
+  assert.ok(
+    host.prompts.some(
+      (entry) =>
+        entry.sessionID === "ses_chat" &&
+        /^Saved memory mem_[a-z0-9]+ for Muse \(note, bot\) — created\.$/.test(entry.text),
+    ),
+    "expected the reply to fall back to session.prompt",
+  );
+});
+
+test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+
+  // Settings view / status.
+  const settings = (await rpc.getSettings({})) as { settings: Record<string, unknown> };
+  assert.deepEqual(settings.settings, {
+    name: "Muse",
+    model: null,
+    notify: true,
+    paused: false,
+    activeBotId: "default",
+  });
+
+  // Create a bot and inspect it.
+  const created = (await rpc.createBot({
+    name: "Work",
+    model: "opencode-go/model-b#fast",
+    system: "Be concise.",
+    color: "#7c9cff",
+  })) as { bot: Record<string, unknown> };
+  const workId = String(created.bot.id);
+  assert.match(workId, /^b_/);
+  assert.equal(created.bot.name, "Work");
+  assert.equal(created.bot.model, "opencode-go/model-b#fast");
+  assert.equal(created.bot.system, "Be concise.");
+  assert.equal(created.bot.color, "#7c9cff");
+  assert.equal(created.bot.active, false);
+  assert.equal(created.bot.busy, false);
+  assert.equal(created.bot.context, null);
+  assert.equal(created.bot.sessionID, null);
+  assert.equal(typeof created.bot.counts, "object");
+
+  const bots = (await rpc.listBots({})) as { bots: Array<Record<string, unknown>> };
+  assert.equal(bots.bots.length, 2);
+  assert.equal(bots.bots.find((bot) => bot.id === "default")?.active, true);
+  assert.equal(((await rpc.getBot({ id: workId })) as { bot: { name: string } }).bot.name, "Work");
+  assert.deepEqual(await rpc.getBot({ id: "missing" }), { bot: null });
+
+  // Ensure chat: creates once, reuses afterwards; bot record persists the session id.
+  const chat = (await rpc.ensureChat({ id: workId })) as { sessionID: string; directory: string; created: boolean };
+  assert.equal(chat.created, true);
+  assert.equal(chat.directory, "/tmp/fake-project");
+  const chatAgain = (await rpc.ensureChat({ id: workId })) as { sessionID: string; created: boolean };
+  assert.equal(chatAgain.sessionID, chat.sessionID);
+  assert.equal(chatAgain.created, false);
+  assert.equal(host.sessions.get(chat.sessionID)?.instructions.get("bot.identity"), "You are Work. Be concise.");
+
+  // updateBot: name change syncs identity; model change switches the chat model.
+  const renamed = (await rpc.updateBot({ id: workId, name: "Ops" })) as { bot: { name: string } };
+  assert.equal(renamed.bot.name, "Ops");
+  assert.equal(host.sessions.get(chat.sessionID)?.instructions.get("bot.identity"), "You are Ops. Be concise.");
+  await rpc.updateBot({ id: workId, model: "opencode-go/model-a" });
+  assert.deepEqual(host.modelSwitches.at(-1), {
+    sessionID: chat.sessionID,
+    model: { providerID: "opencode-go", id: "model-a" },
+  });
+  const cleared = (await rpc.updateBot({ id: workId, model: null })) as { bot: { model: unknown } };
+  assert.equal(cleared.bot.model, null);
+  assert.deepEqual(await rpc.updateBot({ id: "missing", name: "X" }), { bot: null });
+
+  // submitTask for the explicit bot → done in that bot's chat.
+  const submitted = (await rpc.submitTask({ goal: "RPC task", title: "From RPC", bot: workId })) as {
+    task: { id: string; botId: string; status: string; title: string };
+  };
+  assert.equal(submitted.task.botId, workId);
+  assert.equal(submitted.task.title, "From RPC");
+  await waitFor(
+    () =>
+      (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ id: string; status: string }>).find(
+        (task) => task.id === submitted.task.id,
+      )?.status === "done",
+    "rpc task done",
+  );
+  const got = (await rpc.getTask({ id: submitted.task.id })) as {
+    task: { status: string; result: string; sessionID: string; lastModel: string };
+  };
+  assert.equal(got.task.status, "done");
+  assert.equal(got.task.sessionID, chat.sessionID);
+  assert.equal(got.task.lastModel, "opencode-go/model-a");
+  assert.equal(got.task.result, "Host reply from the bot.");
+  assert.deepEqual(await rpc.getTask({ id: "nope" }), { task: null });
+
+  const listed = (await rpc.listTasks({ status: "done", bot: "Ops" })) as { tasks: Array<{ id: string }> };
+  assert.deepEqual(listed.tasks.map((task) => task.id), [submitted.task.id]);
+  const listedDefault = (await rpc.listTasks({ bot: "default" })) as { tasks: unknown[] };
+  assert.deepEqual(listedDefault.tasks, []);
+
+  // listBots now shows session, context, counts and busy=false after the run.
+  const afterRun = (await rpc.getBot({ id: workId })) as {
+    bot: {
+      sessionID: string;
+      busy: boolean;
+      counts: Record<string, number>;
+      context: { messages: number; tokens: number; window: number; percent: number };
+    };
+  };
+  assert.equal(afterRun.bot.sessionID, chat.sessionID);
+  assert.equal(afterRun.bot.busy, false);
+  assert.equal(afterRun.bot.counts.done, 1);
+  assert.equal(afterRun.bot.context.messages, 2);
+  assert.equal(afterRun.bot.context.tokens, 15);
+  assert.equal(afterRun.bot.context.window, 150_000);
+  assert.equal(afterRun.bot.context.percent, 15 / 150_000);
+
+  // updateSettings: active bot validation + view reflects the active bot.
+  await assert.rejects(() => rpc.updateSettings({ activeBotId: "Ghost" }), /Unknown bot/);
+  const switched = (await rpc.updateSettings({ activeBotId: workId, paused: true })) as {
+    settings: Record<string, unknown>;
+  };
+  assert.equal(switched.settings.activeBotId, workId);
+  assert.equal(switched.settings.name, "Ops");
+  assert.equal(switched.settings.paused, true);
+
+  const queuedWhilePaused = (await rpc.submitTask({ goal: "stays queued" })) as { task: { id: string; botId: string } };
+  assert.equal(queuedWhilePaused.task.botId, workId);
+  const cancelled = (await rpc.cancelTask({ id: queuedWhilePaused.task.id })) as { task: { status: string } };
+  assert.equal(cancelled.task.status, "cancelled");
+  assert.deepEqual(await rpc.cancelTask({ id: "nope" }), { task: null });
+  const retried = (await rpc.retryTask({ id: queuedWhilePaused.task.id })) as { task: { status: string } };
+  assert.equal(retried.task.status, "queued");
+  await rpc.updateSettings({ paused: false });
+  await waitFor(
+    () =>
+      (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ id: string; status: string }>).find(
+        (task) => task.id === queuedWhilePaused.task.id,
+      )?.status === "done",
+    "retried RPC task done",
+  );
+  assert.equal(host.prompts.length, 2);
+
+  // deleteBot: removes the bot and reports success; missing → false.
+  assert.deepEqual(await rpc.deleteBot({ id: workId }), { deleted: true });
+  assert.deepEqual(await rpc.deleteBot({ id: workId }), { deleted: false });
+  assert.equal(((await rpc.listBots({})) as { bots: unknown[] }).bots.length, 1);
+  assert.equal(((await rpc.status({})) as { activeBotId: string }).activeBotId, "default");
+
+  // Validation errors propagate as rejected promises (mapped to rpc.internal by the server).
+  await assert.rejects(() => rpc.createBot({ name: "  " }), /Bot name cannot be empty/);
+  await assert.rejects(() => rpc.submitTask({ goal: "" }), /Task goal cannot be empty/);
+});
+
+test("cleanup stops the engine, disposes the runtime and every registration", async () => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  await cleanup();
+  assert.equal(host.disposed.agent, 1);
+  assert.equal(host.disposed.tool, 1);
+  assert.equal(host.disposed.command, 1);
+  assert.equal(host.disposed.rpc, 1);
+  // Lease released on stop.
+  const lease = JSON.parse(JSON.stringify(host.store.get("opencode-bot/leader"))) as { until: number };
+  assert.equal(lease.until, 0);
+});

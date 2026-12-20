@@ -1,0 +1,41 @@
+{
+  "name": "opencode-bot",
+  "version": "0.3.0",
+  "description": "Personal autonomous bots for OpenCode: multi-bot instances, persistent chat sessions with compaction, task queue, routines, durable memory and RPC.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "src",
+    "gui",
+    "docs",
+    "README.md",
+    "examples"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "bot",
+    "agent",
+    "assistant",
+    "automation"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.3.2",
+    "@types/node": "^26.0.0",
+    "typescript": "latest"
+  }
+}
