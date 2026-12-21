@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/opencode-bot-banner.svg" alt="OpenCode Bot banner" width="100%">
+</p>
+
 # opencode-bot
 
 Personal bots that live inside OpenCode: multiple named bots per server, each with its own persistent
