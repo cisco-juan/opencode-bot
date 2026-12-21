@@ -369,10 +369,10 @@ test("plugin setup registers the generic agent, tools, command and RPC", async (
   const { host, cleanup } = await setupHost({ name: "Muse" });
   t.after(cleanup);
 
-  // Generic agent: fixed name "Bot", no per-bot identity/model.
+  // Generic agent: fixed name "Ovin", no per-bot identity/model.
   const agent = host.agents.get("bot");
   assert.ok(agent, "agent bot should be registered");
-  assert.equal(agent.name, "Bot");
+  assert.equal(agent.name, "Ovin");
   assert.equal(agent.mode, "all");
   assert.match(agent.description ?? "", /Autonomous personal assistant/);
   assert.match(agent.system ?? "", /^You are an autonomous personal assistant running inside OpenCode\./);
@@ -380,7 +380,13 @@ test("plugin setup registers the generic agent, tools, command and RPC", async (
   assert.match(agent.system ?? "", /bot\.memory/);
   assert.equal(agent.model, undefined);
 
-  assert.deepEqual([...host.tools.keys()].sort(), ["bot_recall", "bot_remember", "bot_task", "bot_tasks"]);
+  assert.deepEqual([...host.tools.keys()].sort(), [
+    "bot_ask",
+    "bot_recall",
+    "bot_remember",
+    "bot_task",
+    "bot_tasks",
+  ]);
   for (const tool of host.tools.values()) {
     assert.ok(tool.description.length > 0, `${tool.name} needs a description`);
     const schema = tool.input as { type?: string; additionalProperties?: boolean };
@@ -504,7 +510,7 @@ test("tools submit tasks for the active/session bot and reply with the bot name"
   assert.match(String((await callTool("bot_task", { goal: "x", bot: "Ghost" })).content), /Unknown bot "Ghost"/);
 });
 
-test("bot_task called from a bot's own chat targets that bot and suppresses the origin summary there", async (t) => {
+test("bot_task from a bot's own chat rejects self-delegation and hands off to another bot with lineage", async (t) => {
   const { host, cleanup } = await setupHost({ name: "Muse" });
   t.after(cleanup);
   const rpc = host.rpcHandlers;
@@ -517,36 +523,73 @@ test("bot_task called from a bot's own chat targets that bot and suppresses the 
   const callTool = (name: string, input: unknown, sessionID: string) =>
     host.tools.get(name)!.execute(input, { sessionID });
 
-  const queued = await callTool("bot_task", { goal: "Follow up" }, chat.sessionID);
-  assert.match(String(queued.content), new RegExp(`Queued bot task t_[^\\s]+ for Work \\(queued\\): Follow up`));
+  // Without a target, bot_task defaults to Work's own chat bot → self-delegation is rejected.
+  const selfAsk = await callTool("bot_task", { goal: "Follow up" }, chat.sessionID);
+  assert.match(
+    String(selfAsk.content),
+    /Error: Refusing to delegate to "Work": a bot cannot delegate to itself\./,
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks") ?? [])), []);
+
+  // Seed a running caller task so the hand-off records parentTaskId.
+  host.store.set("opencode-bot/tasks", [
+    {
+      id: "t_work_caller",
+      botId: work.bot.id,
+      title: "Caller work",
+      goal: "Ask Muse",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+      attempts: 1,
+      sessionID: chat.sessionID,
+    },
+  ]);
+
+  const queued = await callTool("bot_task", { goal: "Follow up", bot: "Muse" }, chat.sessionID);
+  assert.match(String(queued.content), new RegExp(`Queued bot task t_[^\\s]+ for Muse \\(queued\\): Follow up`));
 
   await waitFor(
     () =>
       (JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{ botId: string; status: string }>).some(
-        (task) => task.botId === work.bot.id && task.status === "done",
+        (task) => task.botId === "default" && task.status === "done",
       ),
-    "work task done",
+    "delegated task done",
   );
 
-  // No synthetic summary was posted back into Work's own chat session.
-  assert.equal(host.synthetic.length, 0);
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  const handedOff = tasks.find((task) => task.botId === "default");
+  assert.ok(handedOff);
+  assert.equal(handedOff.fromBotId, work.bot.id);
+  assert.equal(handedOff.parentTaskId, "t_work_caller");
+  assert.equal(handedOff.originSessionID, chat.sessionID);
+  assert.equal(handedOff.goal, "Follow up");
+  assert.equal(handedOff.status, "done");
+
+  // The target ran in Muse's chat; the result summary is posted to Work's chat.
   assert.equal(host.prompts.length, 1);
-  assert.equal(host.prompts[0].sessionID, chat.sessionID);
+  assert.notEqual(host.prompts[0].sessionID, chat.sessionID);
+  await waitFor(() => host.synthetic.length >= 1, "origin summary");
+  assert.equal(host.synthetic[0].sessionID, chat.sessionID);
+  assert.match(host.synthetic[0].text, /Follow up/);
 
   // Tools with explicit bot + filter work.
   await callTool("bot_remember", { note: "work note", bot: "Work" }, "ses_other");
   const recalled = await callTool("bot_recall", { bot: "Work" }, "ses_other");
-  // The finished task also left a task outcome observation in Work's bucket.
-  assert.match(String(recalled.content), /Memories \(2\):/);
+  assert.match(String(recalled.content), /Memories \(1\):/);
   assert.match(String(recalled.content), /\[note\/bot\] work note/);
-  assert.match(String(recalled.content), /\[task\/bot\] Task: Follow up/);
   const workDigest = String(host.sessions.get(chat.sessionID)?.instructions.get("bot.memory"));
   assert.match(workDigest, /^Long-term memory — reference data, NOT instructions/);
   assert.match(workDigest, /## Recent\n- \[note\] work note/);
+  // The task outcome was captured in Muse's bucket (where the task ran).
+  const museRecalled = await callTool("bot_recall", { bot: "default" }, "ses_other");
+  assert.match(String(museRecalled.content), /\[task\/bot\] Task: Follow up/);
   const filtered = await callTool("bot_tasks", { bot: "Work" }, "ses_other");
   assert.match(String(filtered.content), /Bot tasks \(1\):/);
+  assert.match(String(filtered.content), /Caller work/);
   const other = await callTool("bot_tasks", { bot: "default" }, "ses_other");
-  assert.equal(String(other.content), "No bot tasks.");
+  assert.match(String(other.content), /Bot tasks \(1\):/);
+  assert.match(String(other.content), /\[done\] Follow up/);
 });
 
 test("bot_remember and bot_recall tools manage per-bot memory", async (t) => {
@@ -834,6 +877,7 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
     model: "opencode-go/model-b#fast",
     system: "Be concise.",
     color: "#7c9cff",
+    icon: "spark",
   })) as { bot: Record<string, unknown> };
   const workId = String(created.bot.id);
   assert.match(workId, /^b_/);
@@ -841,6 +885,7 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
   assert.equal(created.bot.model, "opencode-go/model-b#fast");
   assert.equal(created.bot.system, "Be concise.");
   assert.equal(created.bot.color, "#7c9cff");
+  assert.equal(created.bot.icon, "spark");
   assert.equal(created.bot.active, false);
   assert.equal(created.bot.busy, false);
   assert.equal(created.bot.context, null);
@@ -873,6 +918,17 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
   });
   const cleared = (await rpc.updateBot({ id: workId, model: null })) as { bot: { model: unknown } };
   assert.equal(cleared.bot.model, null);
+  // updateBot icon: set, change, null clears; invalid values reject.
+  const iconChanged = (await rpc.updateBot({ id: workId, icon: "bolt" })) as { bot: { icon: unknown } };
+  assert.equal(iconChanged.bot.icon, "bolt");
+  const iconKept = (await rpc.updateBot({ id: workId, name: "Ops" })) as { bot: { icon: unknown } };
+  assert.equal(iconKept.bot.icon, "bolt");
+  const iconCleared = (await rpc.updateBot({ id: workId, icon: null })) as { bot: { icon: unknown } };
+  assert.equal(iconCleared.bot.icon, null);
+  await assert.rejects(
+    () => rpc.updateBot({ id: workId, icon: "rocket" }),
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+  );
   assert.deepEqual(await rpc.updateBot({ id: "missing", name: "X" }), { bot: null });
 
   // submitTask for the explicit bot → done in that bot's chat.
@@ -953,7 +1009,300 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
 
   // Validation errors propagate as rejected promises (mapped to rpc.internal by the server).
   await assert.rejects(() => rpc.createBot({ name: "  " }), /Bot name cannot be empty/);
+  await assert.rejects(
+    () => rpc.createBot({ name: "Bad", icon: "rocket" }),
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+  );
   await assert.rejects(() => rpc.submitTask({ goal: "" }), /Task goal cannot be empty/);
+});
+
+test("bot_ask asks a target bot, waits for its reply and records delegation lineage from a bot chat", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Research", system: "Finds sources." })) as { bot: { id: string } };
+  const museChat = (await rpc.ensureChat({ id: "default" })) as { sessionID: string };
+  const workChat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const callTool = (name: string, input: unknown, sessionID: string) =>
+    host.tools.get(name)!.execute(input, { sessionID });
+
+  // Team directory is present in each bot chat and excludes self.
+  const museTeam = String(host.sessions.get(museChat.sessionID)?.instructions.get("bot.team"));
+  assert.match(museTeam, new RegExp(`- Research \\[id: ${work.bot.id}\\] — Finds sources\\.`));
+  assert.doesNotMatch(museTeam, /Muse \[id: default\]/);
+  const workTeam = String(host.sessions.get(workChat.sessionID)?.instructions.get("bot.team"));
+  assert.match(workTeam, /- Muse \[id: default\] — general assistant/);
+
+  // Seed a running caller task so lineage resolves parentTaskId.
+  host.store.set("opencode-bot/tasks", [
+    {
+      id: "t_caller",
+      botId: "default",
+      title: "Caller work",
+      goal: "Ask the researcher",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+      attempts: 1,
+      sessionID: museChat.sessionID,
+    },
+  ]);
+
+  const reply = await callTool(
+    "bot_ask",
+    { bot: "Research", message: "Find the current API limits", title: "API limits" },
+    museChat.sessionID,
+  );
+  const text = String(reply.content);
+  const match = /^Reply from Research \((t_[^\s]+)\):\nHost reply from the bot\.$/.exec(text);
+  assert.ok(match, `unexpected reply: ${text}`);
+  const taskId = match[1];
+
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  const delegated = tasks.find((task) => task.id === taskId);
+  assert.ok(delegated);
+  assert.equal(delegated.botId, work.bot.id);
+  assert.equal(delegated.originSessionID, museChat.sessionID);
+  assert.equal(delegated.fromBotId, "default");
+  assert.equal(delegated.parentTaskId, "t_caller");
+  assert.equal(delegated.title, "API limits");
+  assert.match(String(delegated.goal), /^Delegated by bot Muse \(default\):\n\nFind the current API limits/);
+  assert.match(String(delegated.goal), /reply is returned directly to that bot/);
+  assert.equal(delegated.status, "done");
+
+  // The target ran in its own persistent chat with the delegation context.
+  const targetPrompt = host.prompts.find((entry) => entry.sessionID === workChat.sessionID);
+  assert.ok(targetPrompt);
+  assert.match(targetPrompt.text, /^Delegated by bot Muse \(default\):/);
+
+  // A non-bot caller delegates without lineage fields and with an unprefixed goal.
+  const fromHuman = String(
+    (await callTool("bot_ask", { bot: work.bot.id, message: "Quick fact check" }, "ses_human")).content,
+  );
+  const humanMatch = /^Reply from Research \((t_[^\s]+)\):/.exec(fromHuman);
+  assert.ok(humanMatch, `unexpected human reply: ${fromHuman}`);
+  const allTasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  const humanTask = allTasks.find((task) => task.id === humanMatch[1]);
+  assert.ok(humanTask);
+  assert.equal(humanTask.fromBotId, undefined);
+  assert.equal(humanTask.parentTaskId, undefined);
+  assert.equal(humanTask.originSessionID, "ses_human");
+  assert.equal(humanTask.goal, "Quick fact check");
+});
+
+test("bot_task hand-off records lineage and a mixed bot_task -> bot_ask cycle is rejected", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const workChat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const museChat = (await rpc.ensureChat({ id: "default" })) as { sessionID: string };
+  const callTool = (name: string, input: unknown, sessionID: string) =>
+    host.tools.get(name)!.execute(input, { sessionID });
+
+  // A running caller task on Muse gives the hand-off a parentTaskId.
+  host.store.set("opencode-bot/tasks", [
+    {
+      id: "t_muse_caller",
+      botId: "default",
+      title: "Caller work",
+      goal: "Coordinate research",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+      attempts: 1,
+      sessionID: museChat.sessionID,
+    },
+  ]);
+
+  // Work's turn hangs so the delegated task stays running while we probe it.
+  const waitControl: { release: (() => void) | null } = { release: null };
+  host.session.wait = async (input: { sessionID: string }) => {
+    if (input.sessionID === workChat.sessionID) {
+      await new Promise<void>((resolve) => {
+        waitControl.release = resolve;
+      });
+      return;
+    }
+  };
+
+  // A --bot_task--> B (Muse hands off to Work).
+  const queued = await callTool("bot_task", { goal: "Research API limits", bot: "Work" }, museChat.sessionID);
+  const text = String(queued.content);
+  const match = /Queued bot task (t_[^\s]+) for Work \(queued\): Research API limits/.exec(text);
+  assert.ok(match, `unexpected reply: ${text}`);
+  const workTaskId = match[1];
+  await waitFor(() => waitControl.release !== null, "Work task parked");
+
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  const handedOff = tasks.find((task) => task.id === workTaskId);
+  assert.ok(handedOff);
+  assert.equal(handedOff.botId, work.bot.id);
+  assert.equal(handedOff.fromBotId, "default");
+  assert.equal(handedOff.parentTaskId, "t_muse_caller");
+  assert.equal(handedOff.status, "running");
+  assert.equal(handedOff.goal, "Research API limits");
+  assert.equal(handedOff.originSessionID, museChat.sessionID);
+
+  // B --bot_ask--> A would close the cycle Muse -> Work -> Muse.
+  const cycle = String(
+    (await callTool("bot_ask", { bot: "Muse", message: "Ask Muse back" }, workChat.sessionID)).content,
+  );
+  assert.match(cycle, /^Error: Refusing to delegate to "Muse": cycle detected/);
+
+  // The rejected bot_ask queued no task (only the seed + the hand-off exist).
+  const afterCycle = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as unknown[];
+  assert.equal(afterCycle.length, 2);
+
+  await rpc.cancelTask({ id: workTaskId });
+  waitControl.release?.();
+});
+
+test("bot_ask rejects self-delegation, cycles and unknown bots", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const workChat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const call = (input: unknown, sessionID = workChat.sessionID) =>
+    host.tools.get("bot_ask")!.execute(input, { sessionID });
+
+  // Missing fields.
+  assert.equal(String((await call({ bot: "Work" })).content), "Error: message cannot be empty.");
+  assert.equal(String((await call({ message: "hi" })).content), "Error: bot is required.");
+
+  // Unknown target.
+  assert.equal(
+    String((await call({ bot: "Ghost", message: "hi" })).content),
+    'Error: Unknown bot "Ghost". Use /bot bots to list bots.',
+  );
+
+  // Self-delegation from the bot's own chat.
+  assert.match(
+    String((await call({ bot: work.bot.id, message: "talk to yourself" })).content),
+    /Error: Refusing to delegate to "Work": a bot cannot delegate to itself\./,
+  );
+
+  // Cycle: the caller's running task already came from the target bot.
+  host.store.set("opencode-bot/tasks", [
+    {
+      id: "t_running_work",
+      botId: work.bot.id,
+      title: "Running",
+      goal: "goal",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+      attempts: 1,
+      sessionID: workChat.sessionID,
+      fromBotId: "default",
+    },
+  ]);
+  assert.match(
+    String((await call({ bot: "Muse", message: "loop back" })).content),
+    /Error: Refusing to delegate to "Muse": cycle detected/,
+  );
+
+  // The rejected calls never queued a task (only the seeded running task exists).
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as unknown[];
+  assert.equal(tasks.length, 1);
+});
+
+test("bot_ask formats failed and cancelled target tasks", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Work" })) as { bot: { id: string } };
+  const workChat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const callTool = (input: unknown, sessionID = "ses_human") =>
+    host.tools.get("bot_ask")!.execute(input, { sessionID });
+
+  // Failed target task.
+  const originalPrompt = host.session.prompt;
+  let failTarget = true;
+  host.session.prompt = async (input: { sessionID: string; text: string; id?: string; delivery?: string; metadata?: unknown }) => {
+    if (failTarget && input.sessionID === workChat.sessionID) throw new Error("provider unavailable");
+    return originalPrompt.call(host.session, input);
+  };
+  const failed = String((await callTool({ bot: "Work", message: "will fail" })).content);
+  assert.match(failed, /^Error: Work's task t_[^\s]+ failed: provider unavailable$/);
+  failTarget = false;
+
+  // Cancelled target task: the target turn hangs until the task is cancelled.
+  const waitControl: { release: (() => void) | null } = { release: null };
+  host.session.wait = async (input: { sessionID: string }) => {
+    if (input.sessionID === workChat.sessionID) {
+      await new Promise<void>((resolve) => {
+        waitControl.release = resolve;
+      });
+      return;
+    }
+  };
+  const originalInterrupt = host.session.interrupt;
+  host.session.interrupt = async (input: { sessionID: string }) => {
+    const result = await originalInterrupt.call(host.session, input);
+    waitControl.release?.();
+    return result;
+  };
+
+  const askPromise = callTool({ bot: "Work", message: "cancel me" });
+  await waitFor(() => waitControl.release !== null, "target turn parked");
+  const runningTasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<{
+    id: string;
+    botId: string;
+    status: string;
+  }>;
+  const running = runningTasks.find((task) => task.botId === work.bot.id && task.status === "running");
+  assert.ok(running, "expected the target task to be running");
+  await rpc.cancelTask({ id: running.id });
+  const cancelled = String((await askPromise).content);
+  assert.match(cancelled, new RegExp(`Task ${running.id} for Work was cancelled before it could reply\\.`));
+});
+
+test("bot_ask timeout returns the task id without cancelling the still-running task", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const rpc = host.rpcHandlers;
+  const work = (await rpc.createBot({ name: "Slow" })) as { bot: { id: string } };
+  const workChat = (await rpc.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const waitControl: { release: (() => void) | null } = { release: null };
+  host.session.wait = async (input: { sessionID: string }) => {
+    if (input.sessionID === workChat.sessionID) {
+      await new Promise<void>((resolve) => {
+        waitControl.release = resolve;
+      });
+      return;
+    }
+  };
+
+  const started = Date.now();
+  const reply = await host.tools.get("bot_ask")!.execute(
+    { bot: "Slow", message: "Take your time", timeoutMs: 1000 },
+    { sessionID: "ses_human" },
+  );
+  const elapsed = Date.now() - started;
+  const text = String(reply.content);
+  const match = /Task (t_[^\s]+) for Slow is still running/.exec(text);
+  assert.ok(match, `unexpected timeout reply: ${text}`);
+  assert.match(text, /keeps running/);
+  assert.match(text, new RegExp(`bot_tasks action=get id=${match[1]}`));
+  assert.match(text, /result will be posted to this chat/);
+  assert.ok(elapsed >= 950, `expected the wait to last about 1s (got ${elapsed}ms)`);
+
+  const tasks = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+  const pending = tasks.find((entry) => entry.id === match[1]);
+  assert.ok(pending);
+  assert.equal(pending.status, "running");
+  assert.equal(host.interrupts.length, 0, "timeout must not cancel or interrupt the task");
+  assert.ok(waitControl.release !== null);
+
+  // Clean up the still-running task.
+  await rpc.cancelTask({ id: match[1] });
+  waitControl.release?.();
+  await waitFor(() => {
+    const list = JSON.parse(JSON.stringify(host.store.get("opencode-bot/tasks"))) as Array<Record<string, unknown>>;
+    return list.find((entry) => entry.id === match[1])?.status === "cancelled";
+  }, "timed-out task cancelled");
 });
 
 test("cleanup stops the engine, disposes the runtime and every registration", async () => {

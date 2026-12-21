@@ -110,7 +110,7 @@ export default Plugin.define({
             try {
               const raw = unwrap(await rpc.status({}, locationOptions()));
               const counts = isRecord(raw.counts) ? raw.counts : raw;
-              const name = asString(raw.name).trim() || "Bot";
+              const name = asString(raw.name).trim() || "Ovin";
               const queued = asCount(counts.queued);
               const running = asCount(counts.running);
               const scheduled = asCount(counts.scheduled);

@@ -9,6 +9,7 @@ import {
   MEMORY_KEY,
   SETTINGS_KEY,
   TASKS_KEY,
+  normalizeBot,
   normalizeMemory,
   normalizeTask,
 } from "../src/bot/store.ts";
@@ -50,6 +51,7 @@ test("bots round-trip and malformed entries are dropped", async () => {
       model: "opencode/big-pickle",
       system: "Be brief.",
       color: "#7c9cff",
+      icon: "spark",
       sessionID: "ses_1",
       createdAt: 10,
       updatedAt: 20,
@@ -67,6 +69,7 @@ test("bots round-trip and malformed entries are dropped", async () => {
       model: "opencode/big-pickle",
       system: "Be brief.",
       color: "#7c9cff",
+      icon: "spark",
       sessionID: "ses_1",
       createdAt: 10,
       updatedAt: 20,
@@ -77,6 +80,7 @@ test("bots round-trip and malformed entries are dropped", async () => {
       model: null,
       system: null,
       color: null,
+      icon: null,
       sessionID: null,
       createdAt: 0,
       updatedAt: 0,
@@ -84,6 +88,29 @@ test("bots round-trip and malformed entries are dropped", async () => {
   ]);
   assert.deepEqual(await store.readBots(), bots);
   assert.deepEqual(JSON.parse(JSON.stringify(kv.data.get(BOTS_KEY))), bots);
+});
+
+test("bots normalize and persist the optional icon", async () => {
+  const kv = new MemoryKV();
+  const store = new BotStore(kv);
+  await kv.set(BOTS_KEY, [
+    { id: "b_legacy", name: "Legacy", createdAt: 1, updatedAt: 1 },
+    { id: "b_icon", name: "Icon", icon: "  bolt  ", createdAt: 2, updatedAt: 2 },
+    { id: "b_bad", name: "Bad", icon: 42, createdAt: 3, updatedAt: 3 },
+  ]);
+  const bots = await store.readBots();
+  assert.deepEqual(
+    bots.map((bot) => [bot.id, bot.icon]),
+    [
+      ["b_legacy", null],
+      ["b_icon", "bolt"],
+      ["b_bad", null],
+    ],
+  );
+  assert.equal(normalizeBot({ id: "x", icon: "   " })?.icon, null);
+  await store.writeBots(bots);
+  const stored = JSON.parse(JSON.stringify(kv.data.get(BOTS_KEY))) as Array<{ icon: unknown }>;
+  assert.deepEqual(stored.map((bot) => bot.icon), [null, "bolt", null]);
 });
 
 // ----- settings ------------------------------------------------------------
@@ -132,6 +159,47 @@ test("tasks save, list, get and upsert (botId defaults to default)", async () =>
   const normalized = normalizeTask(legacy);
   assert.equal(normalized?.botId, "default");
   assert.equal(normalizeTask({ id: "x", title: "t", goal: "g", status: "weird" }), null);
+});
+
+test("normalizeTask preserves delegation lineage (fromBotId/parentTaskId) and drops blanks", async () => {
+  const kv = new MemoryKV();
+  const store = new BotStore(kv);
+  const normalized = normalizeTask({
+    id: "t_delegated",
+    botId: "b_worker",
+    title: "Delegated",
+    goal: "Research",
+    status: "running",
+    createdAt: 1,
+    updatedAt: 2,
+    fromBotId: "  b_caller  ",
+    parentTaskId: "  t_parent  ",
+  });
+  assert.equal(normalized?.fromBotId, "b_caller");
+  assert.equal(normalized?.parentTaskId, "t_parent");
+
+  const blank = normalizeTask({
+    id: "t_plain",
+    botId: "default",
+    title: "Plain",
+    goal: "g",
+    status: "queued",
+    createdAt: 1,
+    updatedAt: 1,
+    fromBotId: "   ",
+    parentTaskId: "",
+  });
+  assert.equal(blank?.fromBotId, undefined);
+  assert.equal(blank?.parentTaskId, undefined);
+  assert.equal("fromBotId" in (blank ?? {}), false);
+  assert.equal("parentTaskId" in (blank ?? {}), false);
+
+  await store.saveTasks([normalized!, makeTask("b_plain")]);
+  const stored = await store.listTasks();
+  assert.equal(stored[0].fromBotId, "b_caller");
+  assert.equal(stored[0].parentTaskId, "t_parent");
+  assert.equal(stored[1].fromBotId, undefined);
+  assert.equal((await store.getTask("t_delegated"))?.parentTaskId, "t_parent");
 });
 
 test("stored tasks are JSON-safe and malformed entries are ignored", async () => {
@@ -306,6 +374,7 @@ test("migrate creates a default bot from v0.1 settings and assigns legacy tasks/
       model: "opencode-go/legacy",
       system: null,
       color: null,
+      icon: null,
       sessionID: null,
       createdAt: 500,
       updatedAt: 500,
@@ -371,8 +440,8 @@ test("migrate keeps existing bots, normalizes empty bot lists and invalid active
 
   // Existing v0.2 bots are preserved; stale activeBotId falls back to default/first.
   await store.writeBots([
-    { id: "b_x", name: "X", model: null, system: null, color: null, sessionID: null, createdAt: 1, updatedAt: 1 },
-    { id: "default", name: "D", model: null, system: null, color: null, sessionID: null, createdAt: 2, updatedAt: 2 },
+    { id: "b_x", name: "X", model: null, system: null, color: null, icon: null, sessionID: null, createdAt: 1, updatedAt: 1 },
+    { id: "default", name: "D", model: null, system: null, color: null, icon: null, sessionID: null, createdAt: 2, updatedAt: 2 },
   ]);
   await store.writeSettings({ notify: true, paused: false, activeBotId: "gone" });
   await store.migrate({ name: "Bot", model: null, notify: true, now: 10 });

@@ -6,29 +6,43 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
 > **A bot, not a cron job.** `opencode-bot` (`v0.3.0`, MIT) is one OpenCode V2 plugin for named bot
 > instances across your servers. Each bot has a persistent chat with identity and memory, runs queued
 > tasks and routines in the background, bounds its context with compaction, keeps a durable
-> observation memory with automatic capture and search, and is reachable via `/bot`, four tools, RPC,
-> the TUI and an OpenCode Desktop dashboard. Runs use OpenCode's own providers and permissions — no
-> separate API keys.
+> observation memory with automatic capture and search, bot-to-bot collaboration via `bot.team` /
+> `bot_ask`, and is reachable via `/bot`, five tools, RPC, the TUI and an OpenCode Desktop dashboard.
+> Runs use OpenCode's own providers and permissions — no separate API keys.
 
 ## What is this?
 
 `opencode-bot` turns OpenCode into personal assistants you can talk to and delegate to:
 
 - **Multiple bots per server** — an automatic `default` bot plus `/bot new <name> [model]`, `createBot`
-  or Desktop **New bot**; each bot has an optional model, persona, color and its own memory.
+  or Desktop **New bot**; each bot has an optional model, persona, color, avatar icon and its own memory.
 - **One persistent chat per bot** — each bot owns a single OpenCode session; you chat with it there and
   its background tasks run there too, so history, context and results stay together.
-- **Goals and routines** — `/bot <goal>` queues a task, `/bot every 1h <goal>` makes a routine; tasks
-  run one at a time in the background.
+- **Goals and routines** — `/bot <goal>` queues a task, `/bot every 1h <goal>` makes a routine; each
+  bot runs one task at a time in the background, and different bots run in parallel.
+- **Bot-to-bot collaboration** — every bot chat gets a `bot.team` directory of its teammates (id,
+  name, specialty); a bot can delegate synchronously with `bot_ask` (waits for the other bot's reply,
+  running concurrently in the target's own chat) or hand off background work with `bot_task`.
+  Bot-initiated delegations, whether `bot_ask` or `bot_task` from a bot chat, carry `fromBotId` /
+  `parentTaskId` lineage with self-delegation, cycle and depth guards.
 - **Persistent memory** — Engram-inspired observations in per-bot and `shared` buckets, with automatic
   capture of direct chat, compaction summaries and task outcomes, keyword search with match-centered
   previews, pin/share/forget controls, and a bounded `bot.memory` digest injected into each bot's chat.
-- **Desktop dashboard** — a Bots panel grouped by server connection shows, creates, deletes and opens
-  bots across every server OpenCode Desktop is connected to.
+- **Desktop dashboard** — per-bot SVG avatars, a horizontal sidebar rail of the main bots with
+  **See more** opening a dedicated Bots panel, searchable Bots panel/dashboard, responsive bot cards
+  in Home/dialog with **Open chat** / **Edit** / **Delete**, and **New bot** / **Edit bot** dialogs;
+  shows, searches, creates, edits, deletes and opens bots across every server OpenCode Desktop
+  connects to.
+- **Charts and reports in chat** — bots can emit fenced `ovin-report` JSON blocks that OpenCode
+  Desktop renders as interactive cards (metrics, charts, sortable tables,
+  progress bars, callouts, tabs, collapsible details), with **Open in panel** / **See full report**
+  opening a dedicated **Reports** panel for the full report; other clients fall back to the readable
+  JSON fence.
 
 Stay in control with `/bot bots`, `/bot use`, `/bot cancel`, `/bot pause` / `resume` and the `/bot memory ...`
 commands; runs follow OpenCode's permission settings. Your coding agent can delegate via `bot_task`,
-`bot_tasks`, `bot_remember` and `bot_recall` (all accept an optional `bot` id/name).
+`bot_ask`, `bot_tasks`, `bot_remember` and `bot_recall` (all accept an optional `bot` id/name except
+`bot_ask`, where `bot` and `message` are required).
 
 ## How it compares
 
@@ -39,7 +53,7 @@ Dated comparison from the Dec 2026 snapshot in [`docs/research.md`](docs/researc
 | **What it is** | OpenCode V2 plugin: multiple named bots across servers, inside your OpenCode | Consumer personal agent (Sep 2026), own secure VM | "AI coworkers"; Personal Edition is one assistant with a computer | "AI teammate with a computer" (1.0 Nov 2026), persistent Bots | Plugins scheduling OpenCode prompts via timers or wrapped automations |
 | **Persistent chat + identity** | One persistent session per bot, identity/memory instructions, compaction | Chat app history and preferences | Named bot with memory, skills and record of work | Persistent Bots with memory and shared computer | Usually none: each scheduled prompt is fire-and-forget |
 | **Multi-bot / servers** | Many bots per server; Desktop dashboard across connected servers | One consumer assistant (Meta-hosted) | One personal assistant (Personal Edition) | Multiple bots in one cloud workspace | No bot identity or per-bot state; each job is a prompt |
-| **Queue + routines** | Persistent global FIFO queue (one run at a time) + timer routines | Background work after you leave; proactive feed | Messages queue; routines run unprompted | Chat messages, routines and event triggers | Yes for schedules; no goal queue |
+| **Queue + routines** | Persistent per-bot FIFO queue (one run per bot, parallel across bots) + timer routines | Background work after you leave; proactive feed | Messages queue; routines run unprompted | Chat messages, routines and event triggers | Yes for schedules; no goal queue |
 | **Memory** | Persistent observation store per bot + shared bucket; auto-captured chat, compaction and task memory, keyword search, bounded digest | Preferences across sessions | Memory and skills per bot | Per-bot memory | Typically none |
 | **Model choice** | Any OpenCode-connected provider; per bot or per task override | Meta Muse Spark family | Provider/harness per bot | Per-bot model | Whatever the prompt uses |
 
@@ -47,15 +61,16 @@ Dated comparison from the Dec 2026 snapshot in [`docs/research.md`](docs/researc
 
 - **Multi-bot registry** — bots persisted server-wide under `opencode-bot/bots`; the active bot (`settings.activeBotId`) is `/bot`'s default target; resolve bots by id or case-insensitive name.
 - **Persistent chat per bot** — created lazily with title = bot name, agent `bot`, the bot's model, the location directory and metadata `{"opencode-bot":{botId}}`; shared by direct chat and background tasks.
-- **Identity and memory as session instructions** — `bot.identity` (`You are <name>. <system>`) and `bot.memory` (bounded digest of durable observations); rewritten only when values change, folded into requests without chat messages.
+- **Identity, memory and team as session instructions** — `bot.identity` (`You are <name>. <system>`), `bot.memory` (bounded digest of durable observations) and `bot.team` (compact directory of the other bots with id, name and specialty, framed as reference data); rewritten only when values change, folded into requests without chat messages.
+- **Bot-to-bot collaboration** — `bot_ask` delegates a question/task to another bot and waits for its reply (the target runs concurrently in its own persistent chat; on timeout the task keeps running and the caller gets its id); `bot_task` hands off background work without waiting. Both `bot_ask` and bot-initiated `bot_task` hand-offs record `fromBotId` and `parentTaskId`; self-delegation, cycles and chains deeper than 4 are rejected.
 - **Persistent memory engine** — Engram-inspired, zero-dependency observations (`mem_…`) in per-bot and `shared` buckets: kinds (`note`, `fact`, `decision`, `preference`, `bugfix`, `pattern`, `discovery`, `summary`, `task`, `chat`), topic upserts, duplicate counts, pinning, pruning, `<private>` redaction, automatic capture and local keyword search.
 - **Bounded context** — compaction before a task prompt at `compactAtPercent` of the model window or `compactAtMessages` messages; failures are non-fatal; compaction summaries can be auto-captured as memory.
-- **Persistent task queue** — FIFO, one task at a time across all bots; states `queued`, `running`, `scheduled` (routines), `done`, `failed`, `cancelled`; `maxTasks` prunes oldest finished tasks.
+- **Persistent task queue** — per-bot FIFO with one task per bot at a time (different bots run concurrently in parallel); states `queued`, `running`, `scheduled` (routines), `done`, `failed`, `cancelled`; `maxTasks` prunes oldest finished tasks.
 - **Recurring routines** — `/bot every 30m <goal>` (`s`, `m`, `h`, `d`, `w`, composites like `1h30m`); a timer tick promotes due routines and reschedules after each run.
 - **Models per bot and per task** — task override → bot model → chat session model → OpenCode default; `task.model` applies to the chat for one run and is restored afterwards.
 - **Notifications** — push via `ctx.experimental.push` where available (OpenCode 2.5+), gated by `notify`; skipped cleanly on older runtimes.
 - **Best-effort leader lease** — one plugin instance per server runs tasks and promotes routines (a read-check-write lease over KV); other locations serve fresh reads and persist mutations.
-- **Surfaces** — `/bot` command, four tools (`bot_task`, `bot_tasks`, `bot_remember`, `bot_recall`), typed RPC (`bot`, 20 methods), three TUI commands and the Desktop Bots dashboard.
+- **Surfaces** — `/bot` command, five tools (`bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`, `bot_recall`), typed RPC (`bot`, 20 methods), three TUI commands, the Desktop Bots dashboard, interactive `ovin-report` chat cards and the Desktop Reports panel (**Bots: Open reports**).
 
 ## Requirements
 
@@ -76,7 +91,7 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
   "plugins": [
     {
       "package": "./opencode-bot",
-      "options": { "name": "Muse", "model": "opencode-go/deepseek-v4.1-flash", "notify": true }
+      "options": { "name": "Ovin", "model": "opencode-go/deepseek-v4.1-flash", "notify": true }
     }
   ]
 }
@@ -93,7 +108,7 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
 1. Install as above and reload OpenCode; connect a provider if needed (`/connect`) and pick a default with `/models`.
 2. Queue a goal for the active (`default`) bot: `/bot summarize the open TODOs in this repo and write PLAN.md`.
 3. See bots with `/bot bots` (`[active]`/`[busy]`, model, chat session, task counts).
-4. Create and switch: `/bot new Muse opencode-go/deepseek-v4.1-flash` then `/bot use Muse`.
+4. Create and switch: `/bot new Ovin opencode-go/deepseek-v4.1-flash` then `/bot use Ovin`.
 5. Check work: `/bot status`, `/bot tasks`, `/bot task <id>` — results are stored on the task and appear in the bot's chat; the submitting session gets a synthetic summary when different.
 6. Models: `/bot model` (show), `/bot model opencode-go/deepseek-v4.1-flash` (set), `/bot model default` (clear), `/bot model list [query]` (browse).
 7. Recurring: `/bot every 1h check the open PRs and post a short digest`. Memory: `/bot remember keep answers short and bulleted`, `/bot memory` (summary), `/bot memory search short answers`, `/bot memory show <id>`; pin/share/forget with `/bot memory pin|unpin|share|forget <id>`.
@@ -103,15 +118,26 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
 
 The package includes an OpenCode Desktop GUI half (`gui/`, plugin id `opencode-bot`, name **Bots**, GUI manifest version `0.2.0`, contract `1.22`, capability `["server-rpc"]`). It requires **Desktop 2.6.x+** and prompts to enable before use.
 
-- **Surfaces** — `sidebar.section` compact Bots list (visible in Side-Tabs layout / wide windows); `home.main` Bots dashboard above the Home session list; titlebar pill **Bots** (`alwaysInTitlebar`) opening the Bots dialog; command palette **Bots: Open dashboard** and `/bots` slash command.
+- **Surfaces** — `sidebar.section` compact horizontal rail of the main bots (active, busy and pending first, up to four across ready servers) with a small count badge and busy dot in the **Bots** header, model/context tile tooltips, and a **See more** button opening the dedicated **Bots** panel in sessions (dashboard dialog fallback outside sessions); `home.main` Bots dashboard above the Home session list; titlebar pill **Bots** (`alwaysInTitlebar`) and command palette **Bots: Open dashboard** / `/bots` slash command using the same panel-with-dialog-fallback opening.
+- **Icons and avatars** — ships a `currentColor` blob mascot brand mark (`gui/icons/mascot.svg`) used in the sidebar header, Home dashboard, Bots panel brand badge and tab, and titlebar pill, plus eight per-bot glyphs in `gui/icons/`: the Ovin ram (`ovin`) and `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`. Each bot has `icon` (one of those glyph names or `null` for automatic); automatic uses the mascot mark as the default bot avatar, while explicit glyphs remain selectable. Avatars are rounded badges tinted with the bot's `color` when valid hex (else accent/text tone).
 - **Grouped by server connection** — lists `Servers.List()` with a server health indicator, server name, optional label and a **local** / **remote** badge (plus `active`). Per-server data uses `Server.RpcAsync("bot", method, input, { server, directory })` after resolving the location via `GET /api/location` (falling back to the server default).
-- **Bot cards** — name, model, color/busy dot, active/busy markers, badges (`running`/`queued`/`scheduled`/`failed`/`done`), context usage (`Model: … · Context: N%`, message/token details in the tooltip), **Open chat** and **Delete**.
+- **Bot cards** — rendered as a wrapping responsive row per server (cards start at 240 pt, grow up to 420 pt and wrap to one per row when narrow): 32 pt avatar, name (truncated with tooltip), active/busy markers, badges (`running`/`queued`/`scheduled`/`failed`/`done`), context usage (`Model: … · Context: N%` with a slim context-usage bar; message/token details and a persona preview in the tooltip), a persona indicator when a system prompt is set, server badge (the server label folds into its tooltip), and **Open chat** plus compact icon-only **Edit** / **Delete** buttons with tooltips; rows, actions and toolbars wrap on narrow widths.
+- **Dedicated Bots panel** — registered with the Desktop Layout service (`AddPanel` id `bots`, title **Bots**, icon `mascot`, width 520) and opened in session routes; a full-height view with brand header, live summary (`N bots · X busy · Y running tasks · Z servers`), a search field (`Search bots…`) and **New bot** / **Refresh** actions, plus scrollable per-server sections (all bots, all states, wrapping responsive cards; toolbars and section headers wrap on narrow widths). Search tokens (whitespace-separated, case-insensitive) must all match the bot name, id, model or server name/label; non-matching bots are hidden, a server section with no match shows `No bots match "…" on this server.` and a `Showing N of M bots` line with **Clear search** appears while filtering. Outside sessions, or if the panel cannot open, it falls back to the dashboard dialog, which shares the same search state. The panel render is memoized on the polling/event signal and search editor version like the slots.
 - **Opening a bot** — calls `ensureChat`, then `Tabs.Open({ server, sessionId, focus: true })` to open its chat in the main UI. The GUI creates no sessions or prompts itself; `ensureChat` owns creation and `Tabs.Open` needs no extra capability.
-- **New bot dialog** — ready **Server**, **Name**, optional **Model** (picker from `/api/model` or free text), optional **Persona / system prompt**; calls `createBot`, shows a toast, refreshes the list and does **not** auto-open the chat. Color is RPC-only (`createBot`/`updateBot`).
-- **Delete** — confirm dialog then `deleteBot`: cancels the bot's tasks, removes its own memory bucket (shared memory is untouched), clears its chat's `bot.memory` instruction, keeps its chat session.
+- **New bot dialog** — ready **Server**, **Name**, optional **Icon** (visual picker showing Auto/mascot and the eight glyphs, with the current pick highlighted; Auto uses the mascot mark), optional **Model** (picker from `/api/model` or free text), optional **Persona / system prompt**; calls `createBot` with `icon` when picked, shows a toast, refreshes the list and does **not** auto-open the chat. Color is set from the Edit bot dialog.
+- **Edit bot dialog** — each bot card has an **Edit** action that opens a prefilled dialog for the bot's own read-only server: **Name** (required), **Icon** (visual picker showing Auto/mascot and the eight glyphs, with the current pick highlighted; Auto uses the mascot mark and sends `null`), **Color** (optional hex field with validation, a preview and preset swatches; blank sends `null`), **Model** (free text plus a picker from the server's `/api/model`; blank sends `null`), and **Persona / system prompt** (multiline; blank sends `null`). It submits `updateBot` with trimmed values and explicit `null` for cleared optional fields, disables the form while saving, keeps the dialog open with the RPC error text on failure (including a `null` bot for an unknown id), and on success resets and closes the dialog, toasts **Bot updated**, refreshes the server and bumps the render. Cancel or dismiss resets the edit form.
+- **Delete** — confirm dialog then `deleteBot`: cancels the bot's tasks, removes its own memory bucket (shared memory is untouched), clears its chat's `bot.memory` and `bot.team` instructions, keeps its chat session.
 - **Refresh** — manual buttons, 5-second poll (skipped while hidden), debounced `session.*` events via `Server.OnEvent("session.", { allServers: true })`, server-list changes, and focus/visibility changes.
-- **Unavailable servers** — a server whose plugin is unreachable shows `opencode-bot not available on this server` (sidebar: `opencode-bot not available`).
-- **Verification note** — typechecked against Desktop 2.6.6 GUI types and smoke-tested with a mocked host; not exercised in a live Desktop install here, so rendering and the enable/approval prompt remain unverified.
+- **Unavailable servers** — a server whose plugin is unreachable shows `opencode-bot not available on this server` (sidebar: `opencode-bot not available`); when the main-bot rail is shown, unavailable/error/not-ready servers remain visible as compact muted lines beneath it.
+- **Charts and reports in chat** — the host `AddCodeBlock` renderer for language `ovin-report` turns a fenced, data-only JSON block (spec: [`docs/reports.md`](docs/reports.md)) into an interactive card:
+  - **Components** — `metrics` tiles, `chart` (`line`/`bar`/`sparkline`, rendered with a native primitive bar view: one row per label, sampled to 12 rows, first series only, with value labels and a multi-series note), `table` (client-side sortable headers), `progress` bars, `callout` notes, `tabs` and collapsible `details`; unknown/invalid pieces are skipped or clamped, and an incomplete or invalid block (invalid JSON, wrong `version`, missing `title`/`components`) returns `null` so the host keeps showing the raw highlighted code while the reply streams. Once the complete JSON is present the card renders even if trailing prose is still streaming.
+  - **Chat preview** — header with icon, title, subtitle and **Open in panel**, the markdown `summary`, the first 3 top-level components, then `+N more sections` and **See full report** when the report is longer.
+  - **Code block action** — `open-report` (**Open report in panel**) parses the block; when the complete valid JSON is present (even while streaming) it stores/selects the report and opens the Reports panel; incomplete or invalid blocks are ignored.
+  - **Reports panel** — `AddPanel` id `reports` (title **Reports**, icon `window-analytics`, width 560), opened with `Layout.OpenPanel("reports")` or the palette command **Bots: Open reports**. It filters stored reports by the session, offers a tab picker when there are several, shows an empty state when none exist and renders the selected report in full (no preview cap).
+  - **Storage** — plugin `Store` key `opencode-bot.reports` (global plain JSON array, shared across windows): entries `{ id, sessionId, title, report, createdAt, updatedAt }`, deduped by `id = r_<hash(sessionId + code)>` (re-opening updates `updatedAt` and moves it to the top), capped at 40 total (oldest `updatedAt` evicted); the selected report id is remembered per session; `reportsStore.Changed` + `Version()` keep the panel reactive.
+  - **Diagnostics and fallbacks** — invalid or incomplete JSON still returns `null` so the host keeps the raw highlighted code; render exceptions no longer vanish silently: the code block shows a visible **Report render failed** card (also logged with `console.error`), a component that throws renders an inline `Could not render <type>: <message>` line, and charts always use the native primitive bar view (host `ui.chart` is intentionally not used for now, for compatibility).
+  - **Fallback** — CLI, TUI and older Desktop clients show the fenced JSON as highlighted code; the bot prompt asks for real data only, no HTML/JS and no secrets.
+- **Verification note** — typechecked against Desktop 2.6.6 GUI types and smoke-tested with a mocked host; not exercised in a live Desktop install here, so rendering (including `ovin-report` charts/reports), interactions and the enable/approval prompt remain unverified.
 
 ## Command reference (`/bot`)
 
@@ -148,15 +174,20 @@ alone (anything else is a goal). Memory commands search the active bot's bucket 
 
 ## Tools
 
-Registered for the normal coding agent. The optional `bot` argument accepts an id or name; unless
-noted, tools default to the bot owning the current chat session, otherwise the active bot. Inside a
-bot's own chat session, `bot_remember` and `bot_recall` always target that session's bot (any `bot`
-override is ignored). There is no `bot_forget` tool for the model; forget/pin/share are command/RPC
+Registered for the normal coding agent. The optional `bot` argument accepts an id or name and, unless
+noted, tools default to the bot owning the current chat session, otherwise the active bot. `bot_ask`
+is the exception: it requires `bot` (target id/name) and `message`. Inside a bot's own chat session,
+`bot_remember` and `bot_recall` always target that session's bot (any `bot` override is ignored).
+Inside a bot chat, the `bot.team` instruction lists the other bots with id, name and specialty
+(reference data, not instructions); `bot_ask` delegates synchronously and `bot_task` handed off from
+a bot chat records `fromBotId`/`parentTaskId` lineage too; both reject self-delegation, cycles and
+chains deeper than 4. There is no `bot_forget` tool for the model; forget/pin/share are command/RPC
 operations.
 
 | Tool | Input | What it does |
 |---|---|---|
-| `bot_task` | `{ goal, title?, model?, every?, bot? }` | Queues a task or routine; result lands in the bot's chat and a summary is posted to the originating session when different |
+| `bot_task` | `{ goal, title?, model?, every?, bot? }` | Queues a task or routine; result lands in the bot's chat and a summary is posted to the originating session when different. Called from a bot chat, it records `fromBotId`/`parentTaskId` lineage and applies the delegation guards (self/cycle/depth) |
+| `bot_ask` | `{ bot, message, title?, timeoutMs? }` | Ask another bot (a `bot.team` specialist) and wait for its reply: the target runs concurrently in its own persistent chat; returns the reply text, or the task id if the wait times out (the task keeps running and its result is posted to this chat). A successful reply also posts the target's result summary as a synthetic message to the calling chat. Default wait `min(180s, max(1000, timeoutMs))`; explicit `timeoutMs` is clamped to `[1000, max(1000, timeoutMs)]`. Delegation is rejected for self-asks, cycles and chains deeper than 4 |
 | `bot_tasks` | `{ action?: "list" \| "get" \| "cancel" \| "retry", id?, status?, bot? }` | List (default, up to 20, newest first; optional status and `bot` filter, no `bot` = all bots), get, cancel or retry tasks |
 | `bot_remember` | `{ note, title?, kind?, topic?, scope? ("bot"\|"shared"), pinned?, bot? }` | Save a durable observation; `kind` defaults to `note`, same `topic` updates in place, identical content bumps `duplicates`, `<private>` is redacted |
 | `bot_recall` | `{ query?, id?, kind?, scope? ("bot"\|"shared"\|"all"), limit?, bot? }` | Query returns compact previews (default 8, 1..50; default scope `all`); `id` returns the full observation; no query lists pinned then newest |
@@ -179,7 +210,7 @@ Options go on the plugin entry in `opencode.jsonc`. `name`/`model` seed the auto
 
 | Option | Default | Description |
 |---|---|---|
-| `name` | `"Bot"` | Seeds the default bot's display name; bots keep per-bot names afterwards |
+| `name` | `"Ovin"` | Seeds the default bot's display name; bots keep per-bot names afterwards |
 | `model` | unset (`null`) | Seeds the default bot's model as `"provider/model"` or `"provider/model#variant"` |
 | `notify` | `true` | Send a push notification when a task finishes or fails (OpenCode 2.5+) |
 | `timeoutMs` | `1800000` | Per-run timeout in milliseconds (30 minutes) |
@@ -209,9 +240,9 @@ second argument. Desktop GUI code uses `Server.RpcAsync("bot", method, input, { 
 | `updateSettings` | `{ notify?, paused?, activeBotId? }` | `{ settings }`; no `model` here — models live on bot records; `activeBotId` must exist |
 | `listBots` | `{}` | `{ bots: BotInfo[] }` |
 | `getBot` | `{ id }` | `{ bot }` (`BotInfo` or `null`) |
-| `createBot` | `{ name, model?, system?, color? }` | `{ bot }` (`BotInfo`); new ids look like `b_...` |
-| `updateBot` | `{ id, name?, model?, system?, color? }` | `{ bot }` (`null` unknown); `null` clears `model`/`system`/`color` |
-| `deleteBot` | `{ id }` | `{ deleted: boolean }`; cancels its tasks, removes its memory bucket, clears its digest instruction, keeps its chat session |
+| `createBot` | `{ name, model?, system?, color?, icon? }` | `{ bot }` (`BotInfo`); `icon` is one of the icon names below; new ids look like `b_...` |
+| `updateBot` | `{ id, name?, model?, system?, color?, icon? }` | `{ bot }` (`null` unknown); `null` clears `model`/`system`/`color`/`icon` |
+| `deleteBot` | `{ id }` | `{ deleted: boolean }`; cancels its tasks, removes its memory bucket, clears its `bot.memory` digest and `bot.team` instructions from the kept chat session |
 | `ensureChat` | `{ id }` | `{ sessionID, directory, created }`; creates the persistent chat when missing |
 | `listMemory` | `{ bot?, scope? ("bot"\|"shared"\|"all"), kind?, query?, limit? }` | `{ observations: MemoryPreview[] }`; query searches (match-centered previews), no query lists pinned then newest; default limit 8 (1..50), default scope `all` |
 | `getMemory` | `{ id }` | `{ observation }` (`MemoryObservation` or `null`); id locates its bucket across bots (bot first, then shared) |
@@ -220,13 +251,17 @@ second argument. Desktop GUI code uses `Server.RpcAsync("bot", method, input, { 
 | `pinMemory` | `{ id, pinned }` | `{ observation }` (`null` when unknown); pinned memories lead the digest |
 | `shareMemory` | `{ id }` | `{ observation }` (`null` when unknown); moves to shared (a shared `topicKey` collision updates the shared copy) |
 
-`BotInfo` = `{ id, name, model, system, color, sessionID, createdAt, updatedAt, active, busy, counts,
-context: { messages, tokens, window, percent } | null, memoryCount }` — `counts` are per bot,
+`BotInfo` = `{ id, name, model, system, color, icon, sessionID, createdAt, updatedAt, active, busy,
+counts, context: { messages, tokens, window, percent } | null, memoryCount }` — `counts` are per bot,
 `memoryCount` is the bot's bucket count plus the shared bucket, `busy` reflects the chat's live state,
 and `percent` is a fraction (`tokens / window`, 0 when the window is unknown); `tokens` sums the last
-assistant message's token usage (an approximation; see Persistent chat).
+assistant message's token usage (an approximation; see Persistent chat). `icon` is one of
+`ovin`, `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`, or `null` for automatic (the GUI
+shows the mascot mark for every automatic bot). Invalid icons fail validation with
+`Invalid icon "<value>". Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench.`
 Tasks have required `botId`, plus optional `model` (explicit per-task override, never written by a
-run), `lastModel` (model used for the most recent run) and `sessionID` (the bot's persistent chat).
+run), `lastModel` (model used for the most recent run), `sessionID` (the bot's persistent chat) and
+delegation lineage `fromBotId` (delegating bot) / `parentTaskId` (caller's running task).
 
 `MemoryObservation` = `{ id ("mem_..."), scope: "bot"|"shared", kind, title, content, topicKey?,
 createdAt, updatedAt, revision, duplicates, pinned?, hash, source?: { type: "manual"|"compaction"|"task"|"chat"|"import"|"engram", sessionID?, taskID? }, external? }`.
@@ -240,7 +275,7 @@ locate the owning bot bucket across bots when no bot is given.
 - **One chat per bot.** On first need (`ensureChat`, a queued task, or the GUI open action) the plugin creates an OpenCode session with `title = bot.name`, `agent: "bot"`, the bot's model (when set), the plugin location directory and metadata `{"opencode-bot": {"botId": "<id>"}}`. The id is stored on the bot record (`sessionID`) and reused; if the session is gone, a new one is created. Chat with the bot directly in that session and its background tasks run there too.
 - **Tasks in the chat.** A task is sent as a user message with delivery `"queue"`, deterministic id `msg_opencode-bot-<taskId>-<attempts>` (OpenCode requires the `msg_` prefix) and metadata `{"opencode-bot": {"taskId": "<id>", "botId": "<id>"}}`. Its `result` is the last assistant text between its own prompt (matched by that id, or by `metadata["opencode-bot"].taskId`) and the next user message in the shared chat, so direct user-chat replies are never attributed to a task; if the prompt is no longer in context (e.g. compacted away) it falls back to the latest assistant text. If the origin session differs from the bot's chat it receives a synthetic summary, and when you submit from the bot chat itself no duplicate summary is posted.
 - **Shared-chat waits and timeouts.** Every wait in a run is bounded by `timeoutMs`, including the pre-prompt wait for the bot chat to become idle. If the chat stays busy (e.g. a user turn waiting on a permission/question, or a long direct chat), the task fails with `Timed out waiting for the bot chat to become idle after <duration> (chat busy)`; the chat is **not** interrupted, routines reschedule normally and the queue continues. After prompting, a timeout interrupts the chat and fails the task with `Timed out after <duration>`. A compaction settle timeout is non-fatal (`Timed out waiting for the session to settle after compaction (...)`): the run continues and OpenCode's auto-compaction remains the backstop.
-- **Identity and memory instructions.** Two keyed instruction entries live on the chat session: `bot.identity` (`You are <name>. <system>`; just `You are <name>.` without a persona) and `bot.memory` — a compact digest of durable observations framed as reference data (not instructions), with `## Pinned`, `## Recent` and `## Chat summaries` sections under a strict UTF-8 byte budget (`memoryDigestBytes`, default 3000). OpenCode folds them into each request as keyed `<context key="...">` blocks without adding chat messages; entries are rewritten only when the value changes (diff-only, since instruction updates append system messages), and `bot.memory` is removed when there are no observations. The generic `bot` agent is shared by all bots and fixed to the name "Bot"; per-bot identity comes from these instructions.
+- **Identity, memory and team instructions.** Three keyed instruction entries live on the chat session: `bot.identity` (`You are <name>. <system>`; just `You are <name>.` without a persona), `bot.memory` — a compact digest of durable observations framed as reference data (not instructions), with `## Pinned`, `## Recent` and `## Chat summaries` sections under a strict UTF-8 byte budget (`memoryDigestBytes`, default 3000) — and `bot.team` — a compact directory of the other bots (one line per teammate: `- <name> [id: <id>] — <specialty>`, specialty from the bot's persona first line truncated to 160 chars or `general assistant`), framed as reference data and pointing at `bot_ask` / `bot_task`. `bot.team` excludes the bot itself, is rewritten only when the value changes, is refreshed on bot create/update/delete for every existing bot chat and at task start, and is removed when there are no other bots. OpenCode folds them into each request as keyed `<context key="...">` blocks without adding chat messages; entries are rewritten only when the value changes (diff-only, since instruction updates append system messages), and `bot.memory`/`bot.team` are removed when empty. The generic `bot` agent is shared by all bots and fixed to the name "Ovin"; per-bot identity comes from these instructions.
 - **Memory storage.** Observations live server-wide in `opencode-bot/memory/bot/<botId>` and `opencode-bot/memory/shared` (version marker `opencode-bot/memory/version` = 2); the v0.2 notes map is migrated on first start. See [Persistent memory](#persistent-memory) for the observation model, auto-capture, search and digest.
 - **Compaction.** Before each queued task's prompt, after the chat is idle, the engine measures active context: the sum of the last assistant message's `tokens` (input + output + reasoning + cache read/write) against the model window (`limit.input` / `limit.context`, smaller when both exist) and the message count. This is an approximation that can overstate pure context size (harmless: it compacts slightly early). If `compactAtPercent` (default `0.65`) of the window or `compactAtMessages` (default `80`) messages is reached, it calls `session.compact` (`delivery: "queue"`), waits for `session.compaction.ended` / `failed` (timeout `max(60s, min(timeoutMs, 300s))`) and then for the session to settle within the remaining timeout. Failures and timeouts are non-fatal; OpenCode's own auto-compaction remains the backstop. Set either option to `0` to disable that trigger. With `memoryCapture` enabled, compaction summaries (auto and manual) are also saved as memory observations.
 - **Context stats.** `BotInfo.context` = `{ messages, tokens, window, percent }` (or `null`), and `busy` reflects whether the chat is executing. `busy` tracks `session.execution.started` and clears on `succeeded`/`failed`/`interrupted` with a `time.idle` fallback (`session.idle`/`session.status` are not relied on — 2.3.2 does not emit them). `tokens`/`percent` sum the last assistant message's `tokens` (input + output + reasoning + cache read/write) against the model window — an approximation that can overstate pure context size (harmless: compacts slightly early). Desktop cards show `Context: N%` with message/token details in the tooltip.
@@ -252,7 +287,7 @@ v0.3 adds an Engram-inspired, zero-dependency observation memory stored server-w
 
 - **Observation model** — `MemoryObservation`: `id` (`mem_...`), `scope` (`"bot"` or `"shared"`), `kind` (`note`, `summary`, `task`, `chat`, `fact`, `decision`, `preference`, `bugfix`, `pattern`, `discovery`), `title` (≤120; defaults to the content's first line, ≤60), `content` (≤4000; `summary` ≤12000), optional `topicKey` (≤120, upsert key), `createdAt`, `updatedAt`, `revision` (starts at 1; increments on topic upsert), `duplicates` (exact-duplicate count), `pinned?`, `hash`, `source?` (`{ type: "manual" | "compaction" | "task" | "chat" | "import" | "engram", sessionID?, taskID? }`) and an extensible `external?` object.
 - **Save rules** — within the target bucket: a matching `topic` updates that observation in place (same id/createdAt, `revision++`, pinned/source preserved unless supplied); an identical kind+title+content hash bumps `duplicates` on the existing record; otherwise a new `mem_...` is appended. `<private>...</private>` blocks are replaced with `[redacted]` in titles and content (an unclosed `<private>` redacts to the end). Each bucket is pruned toward `memoryMaxObservations` observations (default 300, clamp 10..5000): oldest non-pinned observations are dropped first, and pinned observations are never pruned (so pinned items can exceed the cap). Shared observations are readable and searchable by every bot.
-- **Storage** — `opencode-bot/memory/bot/<botId>` (array), `opencode-bot/memory/shared` (array) and `opencode-bot/memory/version` = 2. Deleting a bot removes its own bucket and clears `bot.memory` on its kept chat session; shared memory is untouched.
+- **Storage** — `opencode-bot/memory/bot/<botId>` (array), `opencode-bot/memory/shared` (array) and `opencode-bot/memory/version` = 2. Deleting a bot removes its own bucket and clears `bot.memory` and `bot.team` on its kept chat session; shared memory is untouched.
 - **Automatic capture** — when `memoryCapture` is true (default), the **leader** captures (leader-gated; non-leader locations do not capture):
   - **Direct chat prompts** — `ctx.session.hook("prompt")` (with a `session.inbox.enqueued` fallback, deduped by session + message id) appends `- [HH:MM] text` to one rolling observation per bot chat: kind `chat`, `topicKey` `chat-log/<sessionID>`, title `Chat log — <bot> — <YYYY-MM-DD>`, lines ≤500 chars, content rolling ≤4000 chars (oldest lines trimmed), `revision++`. The bot's own task prompts are excluded by their deterministic id/metadata. `<private>` is stripped and an all-private prompt is skipped; chat captures do not rewrite `bot.memory` unless the digest changes (diff-only).
   - **Compaction summaries** — every `session.compaction.ended` with non-empty text, for reason `auto` **and** `manual`, is sanitized (`<private>` and known foreign boilerplate such as Engram's `FIRST ACTION REQUIRED` / `mem_*` nudges dropped) and appended as a new observation: kind `summary` (no `topicKey`; older summaries are kept, exact duplicates are absorbed by hash dedupe), up to 12000 chars, title from the first Markdown heading or meaningful line else `Chat summary — <bot> — <YYYY-MM-DD>`, source `{ type: "compaction", sessionID }`. Empty/native-only summaries are skipped.
@@ -289,7 +324,7 @@ The model actually used is recorded on the task as `lastModel` (`Last model:` in
 /bot model opencode-go/deepseek-v4.1-flash#<variant>         # provider/model#variant
 /bot model default                                           # clear (alias: /bot model reset)
 /bot model list [query]                                      # available models, optionally filtered
-/bot new Muse opencode-go/deepseek-v4.1-flash                # new bot with its own model
+/bot new Ovin opencode-go/deepseek-v4.1-flash                # new bot with its own model
 ```
 
 ## Architecture
@@ -308,13 +343,13 @@ The model actually used is recorded on the task as `lastModel` (`Last model:` in
                                │  opencode-bot/memory/{version,shared,bot/<id>}
                                ▼
         Bot engine — leader holds `opencode-bot/leader`
-        promotes routines · drains FIFO queue · recovers on start
+        promotes routines · per-bot FIFO queues in parallel · recovers on start
         capture paths: prompt hook (chat log) · compaction.ended (summary)
                        · task finalize · manual (/bot remember, bot_remember, saveMemory)
                                │  digest ≤ memoryDigestBytes (UTF-8)
                                ▼
         Persistent chat session (one per bot, agent `bot`)
-        session instructions: bot.identity + bot.memory digest · compaction before tasks
+        session instructions: bot.identity + bot.memory digest + bot.team · compaction before tasks
                                ▼
         OpenCode session/provider (OpenCode Go or any connected provider)
 ```
@@ -340,12 +375,12 @@ Storage is normalized automatically on first start; no manual steps are needed:
 
 ## Limitations and roadmap
 
-- **One task at a time, globally.** The queue is sequential FIFO across all bots on a server: a long run delays everything behind it; each run is bounded by `timeoutMs` (default 30 min). Bots are not parallel workers yet. Because tasks share each bot's persistent chat, a chat kept busy by direct use delays the queue; the pre-prompt idle wait is bounded by `timeoutMs` and fails just that task (`chat busy`, chat not interrupted), then the queue continues and routines reschedule.
+- **One task per bot at a time; different bots run in parallel.** Each bot's queue is FIFO and its tasks run sequentially because they share the bot's persistent chat session; a long run delays only that bot's own queue, and each run is bounded by `timeoutMs` (default 30 min). Because tasks share each bot's persistent chat, a chat kept busy by direct use delays that bot's queue; the pre-prompt idle wait is bounded by `timeoutMs` and fails just that task (`chat busy`, chat not interrupted), then the queue continues and routines reschedule. Bot-to-bot delegation (both `bot_ask` and bot-initiated `bot_task` hand-offs) is limited to depth 4 and rejects self-delegation and cycles; a delegation waiting for a reply holds only the caller's turn while the target runs in its own chat.
 - **Server must be running.** Queue workers and routine timers live in the OpenCode server (including the background service). Stopping it pauses progress; after restart the leader recovers interrupted tasks as described above.
 - **Leader handoff latency.** Only the leader executes tasks; other locations rely on `tickMs` (default 15 s) for pickup and lease expiry (`max(30s, 2 × tickMs)`) for failover. The lease is best-effort (a narrow race is possible between plugin instances in the same server process), not hard mutual exclusion.
 - **Timer-based routines.** `every` durations are polled every `tickMs`, not wall-clock cron; no cron expressions or timezones yet. Native Automations API integration on OpenCode 2.6+ (`ctx.experimental.automation`, available from 2.5) is roadmap so routines can become native automations instead of plugin timers.
 - **Push needs OpenCode 2.5+.** On 2.3.2/2.4 `ctx.experimental.push` is skipped; results still land in the bot's chat and task record (plus the synthetic summary when the origin differs).
-- **Desktop GUI needs OpenCode Desktop 2.6.x+.** Typechecked against the 2.6.6 GUI types and host-mocked smoke-tested, but not run in a live Desktop install here. No edit/rename bot UI yet (RPC `updateBot` exists), no tasks/routines/history panel and **no Memory tab yet** in the GUI (the memory RPC is ready), no color picker in New bot.
+- **Desktop GUI needs OpenCode Desktop 2.6.x+.** Typechecked against the 2.6.6 GUI types and host-mocked smoke-tested; the `ovin-report` renderer, Reports panel and interactions are verified by typecheck (the report streaming regression fix follows Desktop 2.6.4 host behavior). No tasks/routines/history panel and **no Memory tab yet** in the GUI (the memory RPC is ready); New bot has no color field (use Edit bot). Reports are stored in the Desktop plugin `Store` (capped at 40 total, no delete UI yet).
 - **Memory search is keyword-based.** No embeddings or semantic search; tokenization/ranking is heuristic (EN + ES stopwords, diacritics, prefix/inflection, substring fallback), and memory is per server with no cross-server sync.
 - **Bounded digest.** `bot.memory` is a compact approximation (pinned items, recent non-task/summary/chat titles + previews, latest summary titles) limited by `memoryDigestBytes`; details require `bot_recall`, and overflow shows a `bot_recall` pointer. Instruction updates can append system messages to the session; diff-only writes minimize them.
 - **Capture and sanitization are best-effort.** Auto-capture is leader-gated (`memoryCapture: false` disables it; manual saves still work); compaction-summary sanitization is heuristic and may miss foreign boilerplate variants; the chat log is a rolling window (≤4000 chars, drops oldest lines); successful task runs with an empty result are not captured; compaction summaries need `session.compaction.ended` text (empty/native-only summaries are skipped).
@@ -358,7 +393,7 @@ Storage is normalized automatically on first start; no manual steps are needed:
 
 ```bash
 npm install
-npm run check                     # typecheck + tests (198 tests)
+npm run check                     # typecheck + tests (214 tests)
 npm run typecheck                 # tsc --noEmit only
 node --test test/*.test.ts        # unit tests (also npm test) with Node's built-in runner
 cd gui && npm install && npm run typecheck   # Desktop GUI types (uses @opencode/plugin 2.6.6)
@@ -371,9 +406,11 @@ src/index.ts            server plugin: generic bot agent, /bot command, tools, R
 src/rpc.ts              RPC contract exported as BotRpc (RPC id "bot", 20 methods)
 src/tui.tsx             TUI plugin: Bot palette/slash commands
 src/bot/                engine, memory engine (memory.ts), storage, runtime adapter, options, commands, text
-gui/                    Desktop GUI half: plugin.toml + init.ts (Bots dashboard)
+gui/                    Desktop GUI half: plugin.toml + init.ts (Bots dashboard, sidebar rail, Bots panel, ovin-report code block renderer + Reports panel)
+gui/icons/              Desktop GUI SVG icons: mascot.svg brand mark + per-bot glyphs (ovin, spark, bolt, code, leaf, orbit, shield, wrench)
 examples/opencode.jsonc example configuration
+docs/reports.md         ovin-report protocol: JSON schema, components, interactions, storage, examples
 docs/research.md        Dec 2026 personal-agent landscape research snapshot (still the landscape reference)
 ```
 
-Package metadata: `opencode-bot@0.3.0`, `"type": "module"`, exports `.` → `./src/index.ts`, `./tui` → `./src/tui.tsx`, `./rpc` → `./src/rpc.ts`, `./gui-experimental` → `./gui/plugin.toml`; plugin id `opencode.bot`, TUI plugin id `opencode.bot.tui`, GUI plugin id `opencode-bot` (name `Bots`, manifest version 0.2.0), agent id `bot` (name `Bot`), RPC id `bot`. License: MIT.
+Package metadata: `opencode-bot@0.3.0`, `"type": "module"`, exports `.` → `./src/index.ts`, `./tui` → `./src/tui.tsx`, `./rpc` → `./src/rpc.ts`, `./gui-experimental` → `./gui/plugin.toml`; plugin id `opencode.bot`, TUI plugin id `opencode.bot.tui`, GUI plugin id `opencode-bot` (name `Bots`, manifest version 0.2.0), agent id `bot` (name `Ovin`), RPC id `bot`. License: MIT.

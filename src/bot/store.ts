@@ -96,6 +96,10 @@ export function normalizeTask(raw: unknown): BotTask | null {
   if (typeof raw.originSessionID === "string" && raw.originSessionID.length > 0) {
     task.originSessionID = raw.originSessionID;
   }
+  const fromBotId = nonEmptyString(raw.fromBotId);
+  if (fromBotId !== undefined) task.fromBotId = fromBotId;
+  const parentTaskId = nonEmptyString(raw.parentTaskId);
+  if (parentTaskId !== undefined) task.parentTaskId = parentTaskId;
   if (typeof raw.model === "string" && raw.model.length > 0) task.model = raw.model;
   if (typeof raw.lastModel === "string" && raw.lastModel.length > 0) task.lastModel = raw.lastModel;
   if (typeof raw.result === "string") task.result = raw.result;
@@ -137,6 +141,7 @@ export function normalizeBot(raw: unknown): BotRecord | null {
     model: typeof raw.model === "string" ? nonEmptyString(raw.model) ?? null : null,
     system: typeof raw.system === "string" ? (raw.system.trim().length > 0 ? raw.system.trim() : null) : null,
     color: typeof raw.color === "string" ? nonEmptyString(raw.color) ?? null : null,
+    icon: nonEmptyString(raw.icon) ?? null,
     sessionID: nonEmptyString(raw.sessionID) ?? null,
     createdAt,
     updatedAt,
@@ -416,6 +421,7 @@ export class BotStore {
         model: oldModel,
         system: null,
         color: null,
+        icon: null,
         sessionID: null,
         createdAt: seed.now,
         updatedAt: seed.now,

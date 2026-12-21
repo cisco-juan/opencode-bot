@@ -35,6 +35,7 @@ function makeBot(overrides: Partial<BotInfo> = {}): BotInfo {
     model: "opencode/big-pickle",
     system: null,
     color: null,
+    icon: null,
     sessionID: "ses_1",
     createdAt: 1,
     updatedAt: 2,
@@ -234,6 +235,14 @@ test("formatTaskDetail includes bot, optional fields when present", () => {
   assert.doesNotMatch(failed, /Finished:/);
   assert.doesNotMatch(failed, /Result:/);
   assert.doesNotMatch(failed, /Last model:/);
+  assert.doesNotMatch(failed, /From bot:/);
+  assert.doesNotMatch(failed, /Parent task:/);
+
+  const delegated = formatTaskDetail(
+    makeTask({ status: "running", fromBotId: "default", parentTaskId: "t_parent" }),
+  );
+  assert.match(delegated, /From bot: default/);
+  assert.match(delegated, /Parent task: t_parent/);
 });
 
 test("formatMemoryNotes renders newest-first notes", () => {

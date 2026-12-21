@@ -4,6 +4,20 @@
  * and shared between plugin instances (storage is server-wide).
  */
 
+/** Avatar glyph names a bot can pick; `null`/unset lets the GUI pick its default (mascot) icon. */
+export const BOT_ICON_NAMES = [
+  "ovin",
+  "spark",
+  "bolt",
+  "code",
+  "leaf",
+  "orbit",
+  "shield",
+  "wrench",
+] as const;
+
+export type BotIconName = (typeof BOT_ICON_NAMES)[number];
+
 export type TaskStatus = "queued" | "running" | "scheduled" | "done" | "failed" | "cancelled";
 
 export const TASK_STATUSES: readonly TaskStatus[] = [
@@ -36,6 +50,10 @@ export type BotTask = {
   /** The bot's persistent chat session used for the last run. */
   sessionID?: string;
   originSessionID?: string;
+  /** Bot that delegated this task (set for bot-to-bot hand-offs). */
+  fromBotId?: string;
+  /** Task id of the delegating bot that spawned this task (lineage for cycle/depth checks). */
+  parentTaskId?: string;
   /** Explicit per-task model override supplied at submit time. Never set by a run. */
   model?: string;
   /** Model that was actually used for the most recent run (audit/display only). */
@@ -53,6 +71,8 @@ export type BotRecord = {
   model: string | null;
   system: string | null;
   color: string | null;
+  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot) icon. */
+  icon: string | null;
   sessionID: string | null;
   createdAt: number;
   updatedAt: number;
@@ -73,6 +93,8 @@ export type BotInfo = {
   model: string | null;
   system: string | null;
   color: string | null;
+  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot) icon. */
+  icon: string | null;
   sessionID: string | null;
   createdAt: number;
   updatedAt: number;

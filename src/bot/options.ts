@@ -26,7 +26,7 @@ export type BotOptions = {
 };
 
 export const DEFAULT_BOT_OPTIONS: BotOptions = {
-  name: "Bot",
+  name: "Ovin",
   model: null,
   notify: true,
   timeoutMs: 1_800_000,

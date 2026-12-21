@@ -125,8 +125,8 @@ test("input properties match the documented shapes", () => {
   assert.deepEqual(Object.keys(props("cancelTask")), ["id"]);
   assert.deepEqual(Object.keys(props("retryTask")), ["id"]);
   assert.deepEqual(Object.keys(props("updateSettings")).sort(), ["activeBotId", "notify", "paused"]);
-  assert.deepEqual(Object.keys(props("createBot")).sort(), ["color", "model", "name", "system"]);
-  assert.deepEqual(Object.keys(props("updateBot")).sort(), ["color", "id", "model", "name", "system"]);
+  assert.deepEqual(Object.keys(props("createBot")).sort(), ["color", "icon", "model", "name", "system"]);
+  assert.deepEqual(Object.keys(props("updateBot")).sort(), ["color", "icon", "id", "model", "name", "system"]);
   assert.deepEqual(Object.keys(props("deleteBot")), ["id"]);
   assert.deepEqual(Object.keys(props("ensureChat")), ["id"]);
   assert.deepEqual(Object.keys(props("getBot")), ["id"]);
@@ -134,6 +134,8 @@ test("input properties match the documented shapes", () => {
   assert.deepEqual(props("updateBot").model, { anyOf: [{ type: "string" }, { type: "null" }] });
   assert.deepEqual(props("updateBot").system, { anyOf: [{ type: "string" }, { type: "null" }] });
   assert.deepEqual(props("updateBot").color, { anyOf: [{ type: "string" }, { type: "null" }] });
+  assert.deepEqual(props("updateBot").icon, { anyOf: [{ type: "string" }, { type: "null" }] });
+  assert.deepEqual(props("createBot").icon, { type: "string" });
   assert.equal(props("updateBot").name.type, "string");
   assert.equal(props("submitTask").goal.type, "string");
   assert.equal(props("submitTask").bot.type, "string");
@@ -200,6 +202,12 @@ test("task schema marks botId required, includes optional model/lastModel", () =
   assert.equal(properties.model.type, "string");
   assert.equal(properties.lastModel.type, "string");
   assert.equal(properties.routine.type, "object");
+  // Delegation lineage fields are optional and accepted by the strict task schema.
+  assert.equal(properties.fromBotId.type, "string");
+  assert.equal(properties.parentTaskId.type, "string");
+  assert.equal(taskSchema.additionalProperties, false);
+  assert.equal(taskSchema.required.includes("fromBotId"), false);
+  assert.equal(taskSchema.required.includes("parentTaskId"), false);
 });
 
 test("BotInfo, SettingsView and Status output schemas carry the v0.2 fields", () => {
@@ -211,6 +219,7 @@ test("BotInfo, SettingsView and Status output schemas carry the v0.2 fields", ()
     "model",
     "system",
     "color",
+    "icon",
     "sessionID",
     "createdAt",
     "updatedAt",
@@ -221,6 +230,7 @@ test("BotInfo, SettingsView and Status output schemas carry the v0.2 fields", ()
     "memoryCount",
   ]);
   const botProps = botSchema.properties as Record<string, Schema>;
+  assert.deepEqual(botProps.icon, { anyOf: [{ type: "string" }, { type: "null" }] });
   assert.equal(botProps.active.type, "boolean");
   assert.equal(botProps.busy.type, "boolean");
   assert.equal(botProps.counts.type, "object");

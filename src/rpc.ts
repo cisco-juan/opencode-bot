@@ -126,6 +126,8 @@ const TASK_SCHEMA = {
     finishedAt: { type: "number" },
     sessionID: { type: "string" },
     originSessionID: { type: "string" },
+    fromBotId: { type: "string" },
+    parentTaskId: { type: "string" },
     model: { type: "string" },
     lastModel: { type: "string" },
     result: { type: "string" },
@@ -188,6 +190,7 @@ const BOT_INFO_SCHEMA = {
     model: NULLABLE_STRING,
     system: NULLABLE_STRING,
     color: NULLABLE_STRING,
+    icon: NULLABLE_STRING,
     sessionID: NULLABLE_STRING,
     createdAt: { type: "number" },
     updatedAt: { type: "number" },
@@ -203,6 +206,7 @@ const BOT_INFO_SCHEMA = {
     "model",
     "system",
     "color",
+    "icon",
     "sessionID",
     "createdAt",
     "updatedAt",
@@ -383,7 +387,7 @@ export const BotRpc = Rpc.define({
       },
     },
 
-    /** List every bot with live status: active flag, busy, task counts and chat context usage. */
+    /** List every bot with live status: active flag, busy, task counts, chat context usage and avatar icon. */
     listBots: {
       input: EMPTY_INPUT,
       output: {
@@ -416,7 +420,7 @@ export const BotRpc = Rpc.define({
       },
     },
 
-    /** Create a bot (own persistent chat session, identity and memory). */
+    /** Create a bot (own persistent chat session, identity and memory); `icon` is one of ovin, spark, bolt, code, leaf, orbit, shield, wrench. */
     createBot: {
       input: {
         type: "object",
@@ -425,6 +429,7 @@ export const BotRpc = Rpc.define({
           model: { type: "string" },
           system: { type: "string" },
           color: { type: "string" },
+          icon: { type: "string" },
         },
         required: ["name"],
         additionalProperties: false,
@@ -439,7 +444,7 @@ export const BotRpc = Rpc.define({
       },
     },
 
-    /** Update a bot; null clears `model`/`system`/`color`. Returns null for unknown ids. */
+    /** Update a bot; null clears `model`/`system`/`color`/`icon`. Returns null for unknown ids. */
     updateBot: {
       input: {
         type: "object",
@@ -449,6 +454,7 @@ export const BotRpc = Rpc.define({
           model: NULLABLE_STRING,
           system: NULLABLE_STRING,
           color: NULLABLE_STRING,
+          icon: NULLABLE_STRING,
         },
         required: ["id"],
         additionalProperties: false,
@@ -463,7 +469,7 @@ export const BotRpc = Rpc.define({
       },
     },
 
-    /** Delete a bot, cancelling its active tasks and removing its memory. Its chat session is kept. */
+    /** Delete a bot, cancelling its active tasks, removing its memory and clearing `bot.memory`/`bot.team` from its kept chat session. */
     deleteBot: {
       input: {
         type: "object",

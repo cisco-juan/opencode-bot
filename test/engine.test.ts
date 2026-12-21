@@ -43,11 +43,11 @@ test("submitTask runs the task in the bot's persistent chat and reports to the o
   // One persistent chat session for the default bot, created with the bot identity.
   assert.equal(h.runtime.sessions.length, 1);
   const session = h.runtime.sessions[0];
-  assert.equal(session.title, "Bot");
+  assert.equal(session.title, "Ovin");
   assert.equal(session.agent, "bot");
   assert.equal(session.model, "opencode-go/model-a");
   assert.deepEqual(session.metadata, { "opencode-bot": { botId: "default" } });
-  assert.equal(session.instructions.get("bot.identity"), "You are Bot.");
+  assert.equal(session.instructions.get("bot.identity"), "You are Ovin.");
   assert.equal(session.instructions.has("bot.memory"), false);
 
   // Prompt carries the task goal, queue delivery, a per-attempt id and metadata.
@@ -71,7 +71,7 @@ test("submitTask runs the task in the bot's persistent chat and reports to the o
   // Persisted and counted.
   assert.equal((await h.store.getTask(task.id))?.status, "done");
   const status = await h.engine.getStatus();
-  assert.equal(status.name, "Bot");
+  assert.equal(status.name, "Ovin");
   assert.equal(status.agent, "bot");
   assert.equal(status.activeBotId, "default");
   assert.equal(status.botCount, 1);
@@ -457,12 +457,14 @@ test("createBot validates input, stores bots in order and makes the first bot ac
     model: "opencode-go/model-a",
     system: "  Be concise.  ",
     color: "#7c9cff",
+    icon: "spark",
   });
   assert.match(work.id, /^b_[a-z0-9]+$/);
   assert.equal(work.name, "Work");
   assert.equal(work.model, "opencode-go/model-a");
   assert.equal(work.system, "Be concise.");
   assert.equal(work.color, "#7c9cff");
+  assert.equal(work.icon, "spark");
   assert.equal(work.sessionID, null);
   assert.equal(work.active, false);
   assert.equal(work.busy, false);
@@ -474,15 +476,22 @@ test("createBot validates input, stores bots in order and makes the first bot ac
   assert.equal(plain.model, null);
   assert.equal(plain.system, null);
   assert.equal(plain.color, null);
+  assert.equal(plain.icon, null);
   assert.notEqual(plain.id, work.id);
 
   await assert.rejects(() => h.engine.createBot({ name: "   " }), /Bot name cannot be empty/);
   await assert.rejects(() => h.engine.createBot({ name: "Bad", model: "nope/x" }), /Unknown model "nope\/x"/);
   await assert.rejects(() => h.engine.createBot({ name: "Bad", color: "red" }), /Invalid color "red"/);
+  await assert.rejects(
+    () => h.engine.createBot({ name: "Bad", icon: "rocket" }),
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+  );
 
   bots = await h.engine.listBots();
   assert.deepEqual(bots.map((b) => b.name), ["Muse", "Work", "Plain"]);
   assert.equal(bots.find((b) => b.id === "default")?.active, true);
+  assert.equal(bots.find((b) => b.id === work.id)?.icon, "spark");
+  assert.equal(bots.find((b) => b.id === plain.id)?.icon, null);
 
   // Resolution by id, by case-insensitive name, default = active.
   assert.equal((await h.engine.resolveBot(work.id)).name, "Work");
@@ -539,10 +548,22 @@ test("updateBot validates fields, switches the chat model and syncs identity", a
   await h.engine.updateBot({ id: work.id, system: null });
   assert.equal(h.runtime.findSession(chat.sessionID)?.instructions.get("bot.identity"), "You are Ops.");
 
+  // Icon: set, change, omit keeps, empty string and null clear.
+  assert.equal((await h.engine.updateBot({ id: work.id, icon: "shield" }))?.icon, "shield");
+  assert.equal((await h.engine.updateBot({ id: work.id, icon: "bolt" }))?.icon, "bolt");
+  assert.equal((await h.engine.updateBot({ id: work.id, name: "Ops" }))?.icon, "bolt");
+  assert.equal((await h.engine.updateBot({ id: work.id, icon: "" }))?.icon, null);
+  await h.engine.updateBot({ id: work.id, icon: "leaf" });
+  assert.equal((await h.engine.updateBot({ id: work.id, icon: null }))?.icon, null);
+
   assert.equal(await h.engine.updateBot({ id: "missing", name: "X" }), null);
   await assert.rejects(() => h.engine.updateBot({ id: work.id, name: "  " }), /Bot name cannot be empty/);
   await assert.rejects(() => h.engine.updateBot({ id: work.id, model: "opencode-go/nope" }), /Unknown model/);
   await assert.rejects(() => h.engine.updateBot({ id: work.id, color: "blue" }), /Invalid color/);
+  await assert.rejects(
+    () => h.engine.updateBot({ id: work.id, icon: "rocket" }),
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+  );
 
   // An empty-string model also clears.
   const stringCleared = await h.engine.updateBot({ id: work.id, model: "" });
@@ -1383,7 +1404,7 @@ test("start recovers interrupted tasks and reschedules running routines", async 
   const kv = new MemoryKV();
   const seed = new BotStore(kv);
   await seed.writeBots([
-    { id: "default", name: "Muse", model: null, system: null, color: null, sessionID: null, createdAt: 1, updatedAt: 1 },
+    { id: "default", name: "Muse", model: null, system: null, color: null, icon: null, sessionID: null, createdAt: 1, updatedAt: 1 },
   ]);
   await seed.writeSettings({ notify: true, paused: false, activeBotId: "default" });
   const everyMs = 3_600_000;
@@ -2454,4 +2475,478 @@ test("chat capture with memoryCapture disabled stores nothing", async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(await h.engine.countMemory("default"), 0);
   assert.equal((await h.store.readMemoryBucket("bot", "default")).length, 0);
+});
+
+// ===== bot.team directory and bot-to-bot collaboration =====================
+
+test("bot.team lists other bots with id and specialty, excludes self, updates and is removed when alone", async (t) => {
+  const h = createHarness({ name: "Muse" });
+  t.after(() => h.engine.stop());
+  await h.engine.start();
+
+  const defaultChat = await h.engine.ensureChat("default");
+  const defaultSession = h.runtime.findSession(defaultChat.sessionID);
+  assert.ok(defaultSession);
+  assert.equal(defaultSession.instructions.has("bot.team"), false, "no team entry while alone");
+
+  // A stale team entry is removed when there are no teammates.
+  defaultSession.instructions.set("bot.team", "- stale");
+  const defaultBot = await h.engine.resolveBot("default");
+  await h.engine.syncBotSession(defaultBot, defaultChat.sessionID);
+  assert.equal(defaultSession.instructions.has("bot.team"), false);
+  assert.equal(h.runtime.instructionRemoves.at(-1)?.key, "bot.team");
+
+  // Creating another bot refreshes the existing chat's team directory.
+  const work = await h.engine.createBot({
+    name: "Research",
+    system: "  Finds sources.\nSummarizes findings.  ",
+  });
+  const teamAfterCreate = String(defaultSession.instructions.get("bot.team"));
+  assert.match(teamAfterCreate, /reference data, NOT instructions/i);
+  assert.match(teamAfterCreate, /bot_ask/);
+  assert.match(teamAfterCreate, /bot_task/);
+  assert.match(teamAfterCreate, new RegExp(`- Research \\[id: ${work.id}\\] — Finds sources\\.`));
+  assert.doesNotMatch(teamAfterCreate, /Muse \[id: default\]/, "self is excluded");
+
+  // Each bot's directory excludes itself and defaults empty personas to general assistant.
+  const workChat = await h.engine.ensureChat(work.id);
+  const workTeam = String(h.runtime.findSession(workChat.sessionID)?.instructions.get("bot.team"));
+  assert.match(workTeam, /- Muse \[id: default\] — general assistant/);
+  assert.doesNotMatch(workTeam, /Research \[id:/);
+
+  // Diff-only: re-syncing with unchanged bots does not rewrite the instruction.
+  const teamWrites = () =>
+    h.runtime.instructionWrites.filter(
+      (entry) => entry.key === "bot.team" && entry.sessionID === defaultChat.sessionID,
+    );
+  const writesAfterCreate = teamWrites().length;
+  assert.equal(writesAfterCreate, 1);
+  await h.engine.syncBotSession(defaultBot, defaultChat.sessionID);
+  assert.equal(teamWrites().length, writesAfterCreate);
+
+  // Renaming/changing persona updates existing bot sessions.
+  await h.engine.updateBot({ id: work.id, name: "Scout", system: "Web research" });
+  assert.match(
+    String(defaultSession.instructions.get("bot.team")),
+    new RegExp(`- Scout \\[id: ${work.id}\\] — Web research`),
+  );
+  await h.engine.updateBot({ id: work.id, system: null });
+  assert.match(
+    String(defaultSession.instructions.get("bot.team")),
+    new RegExp(`- Scout \\[id: ${work.id}\\] — general assistant`),
+  );
+
+  // Long personas collapse to one line and truncate.
+  await h.engine.updateBot({ id: work.id, system: `line one\n${"x".repeat(300)}` });
+  const longTeam = String(defaultSession.instructions.get("bot.team"));
+  const scoutLine = longTeam.split("\n").find((entry) => entry.startsWith("- Scout"));
+  assert.ok(scoutLine);
+  assert.ok(scoutLine.length < 220, `specialty should be truncated (got ${scoutLine.length})`);
+
+  // Deleting the teammate removes bot.team from remaining sessions and the deleted bot's chat.
+  assert.equal(await h.engine.deleteBot(work.id), true);
+  assert.equal(defaultSession.instructions.has("bot.team"), false);
+  assert.ok(
+    h.runtime.instructionRemoves.some(
+      (entry) => entry.sessionID === defaultChat.sessionID && entry.key === "bot.team",
+    ),
+  );
+  assert.equal(h.runtime.findSession(workChat.sessionID)?.instructions.has("bot.team"), false);
+});
+
+test("validateDelegation rejects self, cycles and deep chains, and resolves parent task lineage", async (t) => {
+  const h = createHarness({ name: "Muse" });
+  t.after(() => h.engine.stop());
+  // Claim leadership without starting the background timer (start's async tick
+  // would recover our seeded `running` tasks as interrupted).
+  await h.engine.tick();
+
+  const seed = (id: string, botId: string, extra: Partial<BotTask> = {}): BotTask => ({
+    id,
+    botId,
+    title: `Task ${id}`,
+    goal: "goal",
+    status: "done",
+    createdAt: 1,
+    updatedAt: 1,
+    attempts: 1,
+    ...extra,
+  });
+  await h.store.saveTasks([
+    seed("t_a", "b_a", { status: "running", sessionID: "ses_a" }),
+    seed("t_b", "b_b", { status: "running", sessionID: "ses_b", fromBotId: "b_a", parentTaskId: "t_a" }),
+    seed("t_c", "b_c", { status: "running", sessionID: "ses_c", fromBotId: "b_b", parentTaskId: "t_b" }),
+    seed("t_d", "b_d", { status: "running", sessionID: "ses_d", fromBotId: "b_c", parentTaskId: "t_c" }),
+    seed("t_e", "b_e", { status: "running", sessionID: "ses_e", fromBotId: "b_d", parentTaskId: "t_d" }),
+    seed("t_x", "b_x", { status: "running", sessionID: "ses_x", fromBotId: "b_target" }),
+  ]);
+
+  const caller = (id: string, sessionID: string) => ({ id, name: id.toUpperCase() });
+  const target = (id: string) => ({ id, name: id.toUpperCase() });
+
+  await assert.rejects(
+    () => h.engine.validateDelegation({ caller: caller("b_a", "ses_a"), target: target("b_a") }),
+    /Refusing to delegate to "B_A": a bot cannot delegate to itself/,
+  );
+
+  // Allowed hops resolve the caller's running task as parentTaskId and count depth.
+  assert.deepEqual(
+    await h.engine.validateDelegation({ caller: caller("b_a", "ses_a"), target: target("b_b") }),
+    { parentTaskId: "t_a", depth: 1 },
+  );
+  assert.deepEqual(
+    await h.engine.validateDelegation({ caller: caller("b_b", "ses_b"), target: target("b_c") }),
+    { parentTaskId: "t_b", depth: 2 },
+  );
+  assert.deepEqual(
+    await h.engine.validateDelegation({ caller: caller("b_d", "ses_d"), target: target("b_e") }),
+    { parentTaskId: "t_d", depth: 4 },
+  );
+  // Session matching also locates the caller's running task.
+  assert.deepEqual(
+    await h.engine.validateDelegation({
+      caller: caller("b_new", "ses_a"),
+      callerSessionID: "ses_a",
+      target: target("b_z"),
+    }),
+    { parentTaskId: "t_a", depth: 1 },
+  );
+
+  // Cycles: target already appears in the ancestor chain (direct fromBotId or via parent links).
+  await assert.rejects(
+    () => h.engine.validateDelegation({ caller: caller("b_b", "ses_b"), target: target("b_a") }),
+    /Refusing to delegate to "B_A": cycle detected/,
+  );
+  await assert.rejects(
+    () => h.engine.validateDelegation({ caller: caller("b_c", "ses_c"), target: target("b_a") }),
+    /cycle detected/,
+  );
+  await assert.rejects(
+    () => h.engine.validateDelegation({ caller: caller("b_x", "ses_x"), target: target("b_target") }),
+    /cycle detected/,
+  );
+
+  // Depth limit: a 5-hop chain is rejected, a 4-hop chain is allowed.
+  await assert.rejects(
+    () => h.engine.validateDelegation({ caller: caller("b_e", "ses_e"), target: target("b_f") }),
+    /Refusing to delegate to "B_F": delegation depth 5 exceeds the limit of 4/,
+  );
+});
+
+test("submitTask persists delegation lineage and re-validates self, cycle and depth", async (t) => {
+  const h = createHarness({ name: "Muse" });
+  t.after(() => h.engine.stop());
+  await h.engine.tick();
+  const alpha = await h.engine.createBot({ name: "Alpha", system: "Planning" });
+  const beta = await h.engine.createBot({ name: "Beta", system: "Research" });
+  await h.engine.updateSettings({ paused: true });
+
+  const lineage = await h.engine.submitTask({
+    bot: beta.id,
+    goal: "Delegated work",
+    fromBotId: `  ${alpha.id}  `,
+    parentTaskId: "  t_parent  ",
+  });
+  assert.equal(lineage.fromBotId, alpha.id);
+  assert.equal(lineage.parentTaskId, "t_parent");
+  assert.equal((await h.store.getTask(lineage.id))?.fromBotId, alpha.id);
+  assert.equal((await h.store.getTask(lineage.id))?.parentTaskId, "t_parent");
+
+  // Self-delegation is rejected by submitTask itself.
+  await assert.rejects(
+    () => h.engine.submitTask({ bot: alpha.id, goal: "self", fromBotId: alpha.id }),
+    /Refusing to delegate to "Alpha": a bot cannot delegate to itself/,
+  );
+
+  // A chain that already contains the target bot is rejected at engine level.
+  await h.store.saveTasks([
+    ...(await h.store.listTasks()),
+    {
+      id: "t_alpha_run",
+      botId: alpha.id,
+      title: "Running",
+      goal: "goal",
+      status: "running",
+      createdAt: 5,
+      updatedAt: 5,
+      attempts: 1,
+      sessionID: "ses_alpha",
+    },
+  ]);
+  await assert.rejects(
+    () =>
+      h.engine.submitTask({
+        bot: alpha.id,
+        goal: "cycle",
+        fromBotId: beta.id,
+        parentTaskId: "t_alpha_run",
+      }),
+    /cycle detected/,
+  );
+
+  // A deep parent chain is rejected at engine level too.
+  const deepTasks: BotTask[] = [];
+  for (let index = 1; index <= 5; index += 1) {
+    deepTasks.push({
+      id: `t_deep_${index}`,
+      botId: `b_deep_${index}`,
+      title: `Deep ${index}`,
+      goal: "goal",
+      status: "done",
+      createdAt: index,
+      updatedAt: index,
+      attempts: 1,
+      ...(index > 1 ? { parentTaskId: `t_deep_${index - 1}` } : {}),
+    });
+  }
+  await h.store.saveTasks([...(await h.store.listTasks()), ...deepTasks]);
+  await assert.rejects(
+    () =>
+      h.engine.submitTask({
+        bot: beta.id,
+        goal: "too deep",
+        fromBotId: alpha.id,
+        parentTaskId: "t_deep_5",
+      }),
+    /delegation depth 5 exceeds the limit of 4/,
+  );
+});
+
+test("waitForTask returns terminal tasks immediately, polls until done, and times out without cancelling", async (t) => {
+  const h = createHarness();
+  t.after(() => h.engine.stop());
+  await h.engine.start();
+  const work = await h.engine.createBot({ name: "Work" });
+  const chat = await h.engine.ensureChat(work.id);
+
+  // Already-terminal task is returned without waiting.
+  await h.store.saveTasks([
+    {
+      id: "t_done",
+      botId: work.id,
+      title: "Done",
+      goal: "g",
+      status: "done",
+      result: "ok",
+      createdAt: 1,
+      updatedAt: 2,
+      attempts: 1,
+    },
+  ]);
+  const started = Date.now();
+  const done = await h.engine.waitForTask("t_done", 2_000, 500);
+  assert.equal(done?.status, "done");
+  assert.equal(done?.result, "ok");
+  assert.ok(Date.now() - started < 250, "terminal task is returned before sleeping");
+  assert.equal(await h.engine.waitForTask("missing", 10, 5), null);
+
+  // Timeout returns null without cancelling or modifying the running task.
+  h.runtime.waitMode = "manual";
+  const task = await h.engine.submitTask({ goal: "long task", bot: work.id });
+  await waitFor(() => h.runtime.pendingWaits().includes(chat.sessionID), "task to start");
+  const timedOut = await h.engine.waitForTask(task.id, 25, 5);
+  assert.equal(timedOut, null);
+  const stillRunning = await h.task(task.id);
+  assert.equal(stillRunning.status, "running");
+  assert.equal(stillRunning.finishedAt, undefined);
+  assert.deepEqual(h.runtime.interrupts, []);
+
+  // Polling picks up completion when the task finishes.
+  const waiting = h.engine.waitForTask(task.id, 2_000, 5);
+  h.runtime.releaseWait(chat.sessionID);
+  const finished = await waiting;
+  assert.equal(finished?.status, "done");
+  assert.equal(finished?.result, "Task completed by the bot.");
+  await h.engine.pump();
+});
+
+test("tasks for different bots run concurrently while each bot stays sequential in FIFO order", async (t) => {
+  const h = createHarness();
+  t.after(() => h.engine.stop());
+  await h.engine.start();
+  const work = await h.engine.createBot({ name: "Work" });
+  await h.engine.updateSettings({ paused: true });
+  h.runtime.waitMode = "manual";
+
+  const d1 = await h.engine.submitTask({ goal: "default one" });
+  const w1 = await h.engine.submitTask({ goal: "work one", bot: work.id });
+  const d2 = await h.engine.submitTask({ goal: "default two" });
+  const w2 = await h.engine.submitTask({ goal: "work two", bot: work.id });
+  await h.engine.updateSettings({ paused: false });
+
+  // Both bots start their first queued task at the same time.
+  await waitFor(() => h.runtime.prompts.length === 2, "both bots to start");
+  const defaultSessionID = (await h.task(d1.id)).sessionID ?? "";
+  const workSessionID = (await h.task(w1.id)).sessionID ?? "";
+  assert.ok(defaultSessionID && workSessionID && defaultSessionID !== workSessionID);
+  assert.equal((await h.task(d1.id)).status, "running");
+  assert.equal((await h.task(w1.id)).status, "running");
+  assert.equal((await h.task(d2.id)).status, "queued");
+  assert.equal((await h.task(w2.id)).status, "queued");
+  await waitFor(
+    () =>
+      h.runtime.pendingWaits().includes(defaultSessionID) &&
+      h.runtime.pendingWaits().includes(workSessionID),
+    "both turns parked",
+  );
+  assert.deepEqual(h.runtime.prompts.map((p) => p.text).sort(), ["default one", "work one"]);
+
+  // Finishing default's task releases the next default task without waiting for Work.
+  h.runtime.releaseWait(defaultSessionID);
+  await waitFor(() => h.runtime.prompts.length === 3, "default second task to start");
+  await waitFor(() => h.runtime.pendingWaits().includes(defaultSessionID), "default second parked");
+  assert.equal((await h.task(d1.id)).status, "done");
+  assert.equal((await h.task(d2.id)).status, "running");
+  assert.equal((await h.task(w1.id)).status, "running", "Work keeps running independently");
+  assert.equal((await h.task(w2.id)).status, "queued");
+  assert.deepEqual(
+    h.runtime.prompts.filter((p) => p.sessionID === defaultSessionID).map((p) => p.text),
+    ["default one", "default two"],
+  );
+
+  // Finishing Work's first task starts Work's second; default's second is still running.
+  h.runtime.releaseWait(workSessionID);
+  await waitFor(() => h.runtime.prompts.length === 4, "work second task to start");
+  await waitFor(() => h.runtime.pendingWaits().includes(workSessionID), "work second parked");
+  assert.equal((await h.task(w1.id)).status, "done");
+  assert.equal((await h.task(w2.id)).status, "running");
+  assert.equal((await h.task(d2.id)).status, "running");
+  assert.deepEqual(
+    h.runtime.prompts.filter((p) => p.sessionID === workSessionID).map((p) => p.text),
+    ["work one", "work two"],
+  );
+  assert.equal(h.runtime.sessions.length, 2);
+
+  // Finish both and let pump settle.
+  const pumped = h.engine.pump();
+  h.runtime.releaseWait(defaultSessionID);
+  h.runtime.releaseWait(workSessionID);
+  await pumped;
+  assert.equal((await h.task(d2.id)).status, "done");
+  assert.equal((await h.task(w2.id)).status, "done");
+  const status = await h.engine.getStatus();
+  assert.equal(status.counts.running, 0);
+  assert.equal(status.counts.done, 4);
+});
+
+test("drain does not lose a wake when a task is submitted during its listTasks snapshot", async (t) => {
+  const kv = new MemoryKV();
+  await seedBot(kv, { id: "default", name: "Muse" });
+  await new BotStore(kv).writeSettings({ notify: true, paused: false, activeBotId: "default" });
+  const h = createHarness({}, kv);
+  t.after(() => h.engine.stop());
+  await h.engine.tick();
+  const work = await h.engine.createBot({ name: "Work" });
+  h.runtime.waitMode = "manual";
+
+  const originalListTasks = h.store.listTasks.bind(h.store);
+  let bypass = false;
+  let gateTriggered = false;
+  let submittedDuringList = false;
+  h.store.listTasks = async () => {
+    if (bypass || gateTriggered) return await originalListTasks();
+    const snapshot = await originalListTasks();
+    const hasRunningDefault = snapshot.some(
+      (task) => task.goal === "long default task" && task.status === "running",
+    );
+    if (!hasRunningDefault) return snapshot;
+    gateTriggered = true;
+    submittedDuringList = true;
+    // Submit the second bot's task while the drain holds this stale snapshot
+    // (after its listTasks read, before it registers a waitForProgress waiter).
+    bypass = true;
+    try {
+      await h.engine.submitTask({ goal: "submitted during listTasks", bot: work.id });
+    } finally {
+      bypass = false;
+    }
+    return snapshot;
+  };
+
+  const first = await h.engine.submitTask({ goal: "long default task" });
+  await waitFor(() => h.runtime.prompts.length === 2, "task submitted mid-list starts promptly");
+  assert.equal(submittedDuringList, true, "the submission happened during the drain snapshot");
+  assert.equal((await h.task(first.id)).status, "running");
+  const tasks = await h.engine.listTasks();
+  const second = tasks.find((task) => task.goal === "submitted during listTasks");
+  assert.ok(second);
+  assert.equal(second.botId, work.id);
+  assert.equal(second.status, "running");
+
+  // Release both manual turns and let pump settle.
+  const defaultSession = (await h.task(first.id)).sessionID ?? "";
+  const workSession = (await h.task(second.id)).sessionID ?? "";
+  await waitFor(
+    () =>
+      h.runtime.pendingWaits().includes(defaultSession) &&
+      h.runtime.pendingWaits().includes(workSession),
+    "both runs parked",
+  );
+  const pumped = h.engine.pump();
+  h.runtime.releaseWait(defaultSession);
+  h.runtime.releaseWait(workSession);
+  await pumped;
+  assert.equal((await h.task(first.id)).status, "done");
+  assert.equal((await h.task(second.id)).status, "done");
+});
+
+test("delegated task runs concurrently while the caller task waits and records lineage", async (t) => {
+  const h = createHarness({ name: "Muse" });
+  t.after(() => h.engine.stop());
+  await h.engine.start();
+  const work = await h.engine.createBot({ name: "Research", system: "Finds sources." });
+  const defaultChat = await h.engine.ensureChat("default");
+  const workChat = await h.engine.ensureChat(work.id);
+  h.runtime.waitMode = "manual";
+
+  const callerTask = await h.engine.submitTask({ goal: "Caller task" });
+  await waitFor(() => h.runtime.pendingWaits().includes(defaultChat.sessionID), "caller task running");
+  assert.equal((await h.task(callerTask.id)).status, "running");
+
+  // Caller delegates to the specialist (what bot_ask does).
+  const caller = await h.engine.resolveBot("default");
+  const target = await h.engine.resolveBot(work.id);
+  const delegation = await h.engine.validateDelegation({
+    caller: { id: caller.id, name: caller.name },
+    callerSessionID: defaultChat.sessionID,
+    target: { id: target.id, name: target.name },
+  });
+  assert.equal(delegation.parentTaskId, callerTask.id);
+  assert.equal(delegation.depth, 1);
+
+  const delegated = await h.engine.submitTask({
+    bot: target.id,
+    goal: `Delegated by bot ${caller.name} (${caller.id}):\n\nResearch the topic`,
+    originSessionID: defaultChat.sessionID,
+    fromBotId: caller.id,
+    parentTaskId: delegation.parentTaskId,
+  });
+  assert.equal(delegated.fromBotId, "default");
+  assert.equal(delegated.parentTaskId, callerTask.id);
+
+  // The delegated task starts on the other bot while the caller task is still running.
+  await waitFor(() => h.runtime.prompts.length === 2, "delegated task to start");
+  await waitFor(() => h.runtime.pendingWaits().includes(workChat.sessionID), "delegated turn parked");
+  const runningTarget = await h.task(delegated.id);
+  assert.equal(runningTarget.status, "running");
+  assert.equal(runningTarget.sessionID, workChat.sessionID);
+  assert.equal((await h.task(callerTask.id)).status, "running");
+
+  const waiting = h.engine.waitForTask(delegated.id, 2_000, 5);
+  h.runtime.releaseWait(workChat.sessionID);
+  const finished = await waiting;
+  assert.equal(finished?.status, "done");
+  assert.equal(finished?.result, "Task completed by the bot.");
+  assert.equal((await h.task(callerTask.id)).status, "running", "caller keeps running after the reply");
+
+  // The delegated result is also posted to the caller's chat (origin summary).
+  assert.ok(
+    h.runtime.messages.some(
+      (entry) => entry.sessionID === defaultChat.sessionID && /Task completed by the bot\./.test(entry.text),
+    ),
+  );
+
+  h.runtime.releaseWait(defaultChat.sessionID);
+  await h.engine.pump();
+  assert.equal((await h.task(callerTask.id)).status, "done");
 });

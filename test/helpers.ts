@@ -686,6 +686,7 @@ export async function seedBot(
     model: bot.model ?? null,
     system: bot.system ?? null,
     color: bot.color ?? null,
+    icon: bot.icon ?? null,
     sessionID: bot.sessionID ?? null,
     createdAt: bot.createdAt ?? 1,
     updatedAt: bot.updatedAt ?? 1,

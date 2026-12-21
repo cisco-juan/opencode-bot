@@ -229,6 +229,8 @@ export function formatTaskDetail(task: BotTask): string {
   if (task.finishedAt !== undefined) lines.push(`Finished: ${formatTime(task.finishedAt)}`);
   if (task.sessionID) lines.push(`Session: ${task.sessionID}`);
   if (task.originSessionID) lines.push(`Origin session: ${task.originSessionID}`);
+  if (task.fromBotId) lines.push(`From bot: ${task.fromBotId}`);
+  if (task.parentTaskId) lines.push(`Parent task: ${task.parentTaskId}`);
   if (task.model) lines.push(`Model: ${task.model}`);
   if (task.lastModel) lines.push(`Last model: ${task.lastModel}`);
   lines.push(`Attempts: ${task.attempts}`);

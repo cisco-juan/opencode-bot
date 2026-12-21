@@ -10,7 +10,7 @@
       "options": {
         // Seeds the auto-created "default" bot's display name. Further bots are
         // created with /bot new, createBot RPC, or the Desktop New bot dialog.
-        "name": "Muse",
+        "name": "Ovin",
         // Seeds the default bot's model: "provider/model" or
         // "provider/model#variant". Leave null/unset to follow the chat
         // session's model or OpenCode's current default model.

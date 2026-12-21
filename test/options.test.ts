@@ -7,6 +7,7 @@ test("parseOptions falls back to defaults for non-object input", () => {
   for (const raw of [undefined, null, "x", 42, [], true]) {
     assert.deepEqual(parseOptions(raw), DEFAULT_BOT_OPTIONS);
   }
+  assert.equal(DEFAULT_BOT_OPTIONS.name, "Ovin");
   assert.equal(DEFAULT_BOT_OPTIONS.compactAtPercent, 0.65);
   assert.equal(DEFAULT_BOT_OPTIONS.compactAtMessages, 80);
 });

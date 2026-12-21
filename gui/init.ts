@@ -21,6 +21,38 @@ const MAX_MODEL_OPTIONS = 200
 
 const DIALOG_DASHBOARD = "opencode-bot.dashboard"
 const DIALOG_NEW_BOT = "opencode-bot.new"
+const DIALOG_EDIT_BOT = "opencode-bot.edit"
+const PANEL_BOTS = "bots"
+const SIDEBAR_MAIN_BOTS = 4
+/** Bot cards start at the minimum width, grow up to the max and wrap when the row lacks room. */
+const BOT_CARD_MIN_WIDTH = 240
+const BOT_CARD_MAX_WIDTH = 420
+const BOT_COLOR_SWATCHES = [
+  "#3b82f6",
+  "#8b5cf6",
+  "#ec4899",
+  "#ef4444",
+  "#f97316",
+  "#f59e0b",
+  "#22c55e",
+  "#14b8a6",
+  "#06b6d4",
+  "#6b7280",
+]
+
+const BOT_ICON_NAMES = ["ovin", "spark", "bolt", "code", "leaf", "orbit", "shield", "wrench"] as const
+type BotIconName = (typeof BOT_ICON_NAMES)[number]
+
+const BOT_ICON_LABELS: Record<BotIconName, string> = {
+  ovin: "Ovin",
+  spark: "Spark",
+  bolt: "Bolt",
+  code: "Code",
+  leaf: "Leaf",
+  orbit: "Orbit",
+  shield: "Shield",
+  wrench: "Wrench",
+}
 
 interface BotCounts {
   queued: number
@@ -44,6 +76,7 @@ interface BotInfo {
   model: string | null
   system: string | null
   color: string | null
+  icon: string | null
   sessionID: string | null
   createdAt: number
   updatedAt: number
@@ -76,6 +109,11 @@ interface ServerRuntime {
   dirty: boolean
 }
 
+interface MainBotEntry {
+  server: ServerView
+  bot: BotInfo
+}
+
 type RpcResult<T> =
   | { ok: true; data: T }
   | { ok: false; kind: "unavailable" | "error"; message: string }
@@ -92,6 +130,26 @@ interface NewBotForm {
   submitAttempt: number
   error: string
   nameInvalid: boolean
+  iconPick: string
+  modelPick: string
+  models: ModelOption[]
+  modelsFor: string
+  modelsLoading: boolean
+  modelsError: string
+  modelsAttempt: number
+}
+
+interface EditBotForm {
+  attempt: number
+  server: string
+  botId: string
+  botName: string
+  submitting: boolean
+  submitAttempt: number
+  error: string
+  nameInvalid: boolean
+  colorInvalid: boolean
+  iconPick: string
   modelPick: string
   models: ModelOption[]
   modelsFor: string
@@ -147,6 +205,7 @@ function normalizeBot(raw: unknown): BotInfo | null {
     model: nullableString(raw.model),
     system: nullableString(raw.system),
     color: nullableString(raw.color),
+    icon: nullableString(raw.icon),
     sessionID: nullableString(raw.sessionID),
     createdAt: finiteNumber(raw.createdAt, 0),
     updatedAt: finiteNumber(raw.updatedAt, 0),
@@ -207,22 +266,67 @@ function serverStateLabel(state: string): string {
   }
 }
 
-function serverTag(server: ServerView): string {
-  return server.label || (server.isLocal ? "local" : server.name)
+const BOT_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
+
+function isBotIconName(value: string): value is BotIconName {
+  return (BOT_ICON_NAMES as readonly string[]).includes(value)
 }
 
-function botDotColor(bot: BotInfo): Color {
-  if (bot.color && /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(bot.color)) return bot.color as HexColor
+/**
+ * Pick the avatar glyph for a bot: its explicit `icon` when valid, else the
+ * mascot mark used as the automatic avatar for every bot.
+ */
+function botAvatarIcon(bot: BotInfo): BotIconName | "mascot" {
+  const explicit = bot.icon ? bot.icon.trim().toLowerCase() : ""
+  if (isBotIconName(explicit)) return explicit
+  return "mascot"
+}
+
+/** Display label for an icon picker value: `""` or an invalid value is Auto. */
+function botIconPickLabel(value: string): string {
+  const normalized = value.trim().toLowerCase()
+  return isBotIconName(normalized) ? BOT_ICON_LABELS[normalized] : "Auto"
+}
+
+/** Glyph for an icon picker value: Auto and invalid values use the mascot mark. */
+function botIconPickGlyph(value: string): BotIconName | "mascot" {
+  const normalized = value.trim().toLowerCase()
+  return isBotIconName(normalized) ? normalized : "mascot"
+}
+
+function botGlyphColor(bot: BotInfo): Color {
+  if (bot.color && BOT_COLOR_RE.test(bot.color)) return bot.color as HexColor
   if (bot.busy) return "accent"
-  return "text-weak"
+  return "icon-strong"
 }
 
-function botSubtitle(bot: BotInfo): string {
-  const parts: string[] = [bot.model || "default model"]
-  if (bot.counts.running > 0) parts.push(`${bot.counts.running} running`)
-  if (bot.counts.queued > 0) parts.push(`${bot.counts.queued} queued`)
-  if (bot.counts.scheduled > 0) parts.push(`${bot.counts.scheduled} scheduled`)
-  return parts.join(" · ")
+interface BotAvatarOptions {
+  key?: string
+  active?: boolean
+  busy?: boolean
+}
+
+/** Rounded avatar badge with the bot's glyph, tinted with its color when valid hex. */
+function botAvatar(bot: BotInfo, size: number, opts: BotAvatarOptions = {}): UiNode {
+  const active = opts.active === true || bot.active
+  const busy = opts.busy === true || bot.busy
+  const iconSize = Math.max(10, Math.round(size * 0.56))
+  return ui.box(
+    {
+      key: opts.key ?? "avatar",
+      w: size,
+      h: size,
+      radius: Math.round(size / 2),
+      fill: "bg-weak",
+      border: active ? "accent" : busy ? "border-strong" : "border-base",
+      borderWidth: 1,
+      center: true,
+      align: "center",
+      justify: "center",
+      shrink: false,
+    },
+    [ui.icon(botAvatarIcon(bot), { key: "glyph", size: iconSize, color: botGlyphColor(bot) })],
+  )
 }
 
 function botMeta(bot: BotInfo): string {
@@ -232,14 +336,36 @@ function botMeta(bot: BotInfo): string {
   return parts.join(" · ")
 }
 
+function personaPreview(system: string | null): string {
+  if (!system) return ""
+  const flat = system.replace(/\s+/g, " ").trim()
+  if (!flat) return ""
+  return flat.length > 120 ? `${flat.slice(0, 119)}…` : flat
+}
+
 function botMetaHelp(bot: BotInfo): string {
-  const context = bot.context
-  if (!context) return bot.model || "default model"
   const lines = [`Model: ${bot.model || "default model"}`]
-  lines.push(`Messages: ${context.messages}`)
-  lines.push(`Tokens: ${Math.round(context.tokens)} / ${Math.round(context.window)}`)
-  lines.push(`Context: ${Math.round(contextPercent(context) ?? 0)}%`)
+  const context = bot.context
+  if (context) {
+    lines.push(`Messages: ${context.messages}`)
+    lines.push(`Tokens: ${Math.round(context.tokens)} / ${Math.round(context.window)}`)
+    lines.push(`Context: ${Math.round(contextPercent(context) ?? 0)}%`)
+  }
+  const persona = personaPreview(bot.system)
+  if (persona) lines.push(`Persona: ${persona}`)
   return lines.join("\n")
+}
+
+function searchTokens(query: string): string[] {
+  const text = query.trim().toLowerCase()
+  if (!text) return []
+  return text.split(/\s+/).filter((token) => token.length > 0)
+}
+
+function botMatchesTokens(bot: BotInfo, server: ServerView, tokens: string[]): boolean {
+  if (tokens.length === 0) return true
+  const haystack = [bot.name, bot.id, bot.model ?? "", server.name, server.label].join(" ").toLowerCase()
+  return tokens.every((token) => haystack.indexOf(token) >= 0)
 }
 
 function extractDirectory(json: unknown): string | undefined {
@@ -312,6 +438,405 @@ function isUnavailableRpc(res: ServerResponse<any>, message: string): boolean {
   return false
 }
 
+// Reports (`ovin-report`) protocol ---------------------------------------------------------------
+// Data-only JSON documents emitted by bots in fenced code blocks; see docs/reports.md. Parsing is
+// pure and defensive: unknown fields/components are ignored, strings/counts are clamped, and a
+// report that fails validation returns null so the host keeps showing the raw highlighted code.
+
+const PANEL_REPORTS = "reports"
+const REPORT_STORE_KEY = "opencode-bot.reports"
+const REPORT_MAX_STORED = 40
+const CHAT_PREVIEW_COMPONENTS = 3
+const REPORT_MAX_DETAILS_DEPTH = 2
+const REPORT_MAX_NESTED_COMPONENTS = 20
+const STATE_MAP_CAP = 500
+
+type ReportTone = "neutral" | "positive" | "warning" | "danger"
+type ReportCalloutTone = "info" | "success" | "warning" | "danger"
+type ReportChartKind = "line" | "bar" | "sparkline"
+type ReportAlign = "left" | "center" | "right"
+
+interface ReportMetricItem {
+  label: string
+  value: string | number
+  detail?: string
+  tone: ReportTone
+}
+
+interface ReportMetricsComponent {
+  type: "metrics"
+  title?: string
+  items: ReportMetricItem[]
+}
+
+interface ReportChartSeries {
+  name?: string
+  values: number[]
+}
+
+interface ReportChartComponent {
+  type: "chart"
+  title?: string
+  chart: ReportChartKind
+  labels?: string[]
+  series: ReportChartSeries[]
+  horizontal?: boolean
+  height?: number
+  range?: [number, number]
+}
+
+interface ReportTableColumn {
+  key: string
+  label: string
+  align?: ReportAlign
+  mono?: boolean
+}
+
+type ReportCell = string | number | boolean
+
+interface ReportTableComponent {
+  type: "table"
+  title?: string
+  columns: ReportTableColumn[]
+  rows: Array<Record<string, ReportCell>>
+  compact?: boolean
+}
+
+interface ReportProgressItem {
+  label: string
+  value: number
+  detail?: string
+}
+
+interface ReportProgressComponent {
+  type: "progress"
+  title?: string
+  items: ReportProgressItem[]
+}
+
+interface ReportCalloutComponent {
+  type: "callout"
+  tone: ReportCalloutTone
+  title?: string
+  text: string
+}
+
+interface ReportTab {
+  id: string
+  label: string
+  components: ReportComponent[]
+}
+
+interface ReportTabsComponent {
+  type: "tabs"
+  tabs: ReportTab[]
+}
+
+interface ReportDetailsComponent {
+  type: "details"
+  label: string
+  open?: boolean
+  components: ReportComponent[]
+}
+
+type ReportComponent =
+  | ReportMetricsComponent
+  | ReportChartComponent
+  | ReportTableComponent
+  | ReportProgressComponent
+  | ReportCalloutComponent
+  | ReportTabsComponent
+  | ReportDetailsComponent
+
+interface ReportDoc {
+  version: 1
+  title: string
+  subtitle?: string
+  summary?: string
+  components: ReportComponent[]
+}
+
+interface StoredReport {
+  id: string
+  sessionId: string
+  title: string
+  report: ReportDoc
+  createdAt: number
+  updatedAt: number
+}
+
+function requiredReportString(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed
+}
+
+function optionalReportString(value: unknown, max: number): string | undefined {
+  return requiredReportString(value, max) ?? undefined
+}
+
+function normalizeMetricTone(value: unknown): ReportTone {
+  return value === "positive" || value === "warning" || value === "danger" ? value : "neutral"
+}
+
+function normalizeCalloutTone(value: unknown): ReportCalloutTone {
+  return value === "success" || value === "warning" || value === "danger" ? value : "info"
+}
+
+function normalizeReportCell(value: unknown): ReportCell {
+  if (typeof value === "string") return value.length > 500 ? value.slice(0, 500) : value
+  if (typeof value === "number") return Number.isFinite(value) ? value : "—"
+  if (typeof value === "boolean") return value
+  if (value === null || value === undefined) return ""
+  return "—"
+}
+
+function parseReportComponent(raw: unknown, detailsDepth: number, allowTabs: boolean): ReportComponent | null {
+  if (!isRecord(raw)) return null
+  const title = optionalReportString(raw.title, 160)
+  switch (raw.type) {
+    case "metrics": {
+      if (!Array.isArray(raw.items)) return null
+      const items: ReportMetricItem[] = []
+      for (const entry of raw.items) {
+        if (items.length >= 12) break
+        if (!isRecord(entry)) continue
+        const label = requiredReportString(entry.label, 80)
+        if (!label) continue
+        let value: string | number | null = null
+        if (typeof entry.value === "string") {
+          const text = entry.value.trim()
+          if (text) value = text.length > 80 ? text.slice(0, 80) : text
+        } else if (typeof entry.value === "number" && Number.isFinite(entry.value)) {
+          value = entry.value
+        }
+        if (value === null) continue
+        const item: ReportMetricItem = { label, value, tone: normalizeMetricTone(entry.tone) }
+        const detail = optionalReportString(entry.detail, 160)
+        if (detail) item.detail = detail
+        items.push(item)
+      }
+      if (items.length === 0) return null
+      const component: ReportMetricsComponent = { type: "metrics", items }
+      if (title) component.title = title
+      return component
+    }
+    case "chart": {
+      const kind = raw.chart
+      if (kind !== "line" && kind !== "bar" && kind !== "sparkline") return null
+      if (!Array.isArray(raw.series)) return null
+      const series: ReportChartSeries[] = []
+      for (const entry of raw.series) {
+        if (series.length >= 8) break
+        if (!isRecord(entry) || !Array.isArray(entry.values)) continue
+        const values: number[] = []
+        for (const value of entry.values) {
+          if (values.length >= 500) break
+          if (typeof value === "number" && Number.isFinite(value)) values.push(value)
+        }
+        if (values.length === 0) continue
+        const name = optionalReportString(entry.name, 80)
+        series.push(name ? { name, values } : { values })
+      }
+      if (series.length === 0) return null
+      const component: ReportChartComponent = { type: "chart", chart: kind, series }
+      if (title) component.title = title
+      if (Array.isArray(raw.labels)) {
+        const labels: string[] = []
+        for (const label of raw.labels) {
+          if (labels.length >= 500) break
+          if (typeof label !== "string") continue
+          labels.push(label.length > 40 ? label.slice(0, 40) : label)
+        }
+        if (labels.length > 0) component.labels = labels
+      }
+      if (raw.horizontal === true) component.horizontal = true
+      if (typeof raw.height === "number" && Number.isFinite(raw.height)) {
+        component.height = Math.max(60, Math.min(400, Math.round(raw.height)))
+      }
+      if (Array.isArray(raw.range) && raw.range.length >= 2) {
+        const min = raw.range[0]
+        const max = raw.range[1]
+        if (
+          typeof min === "number" &&
+          typeof max === "number" &&
+          Number.isFinite(min) &&
+          Number.isFinite(max) &&
+          min < max
+        ) {
+          component.range = [min, max]
+        }
+      }
+      return component
+    }
+    case "table": {
+      if (!Array.isArray(raw.columns) || !Array.isArray(raw.rows)) return null
+      const columns: ReportTableColumn[] = []
+      for (const entry of raw.columns) {
+        if (columns.length >= 12) break
+        if (!isRecord(entry)) continue
+        const key = requiredReportString(entry.key, 64)
+        const label = requiredReportString(entry.label, 120)
+        if (!key || !label) continue
+        const column: ReportTableColumn = { key, label }
+        if (entry.align === "left" || entry.align === "center" || entry.align === "right") column.align = entry.align
+        if (entry.mono === true) column.mono = true
+        columns.push(column)
+      }
+      if (columns.length === 0) return null
+      const rows: Array<Record<string, ReportCell>> = []
+      for (const entry of raw.rows) {
+        if (rows.length >= 200) break
+        if (!isRecord(entry)) continue
+        const row: Record<string, ReportCell> = {}
+        for (const column of columns) row[column.key] = normalizeReportCell(entry[column.key])
+        rows.push(row)
+      }
+      const component: ReportTableComponent = { type: "table", columns, rows }
+      if (title) component.title = title
+      if (raw.compact === true) component.compact = true
+      return component
+    }
+    case "progress": {
+      if (!Array.isArray(raw.items)) return null
+      const items: ReportProgressItem[] = []
+      for (const entry of raw.items) {
+        if (items.length >= 12) break
+        if (!isRecord(entry)) continue
+        const label = requiredReportString(entry.label, 120)
+        if (!label || typeof entry.value !== "number" || !Number.isFinite(entry.value)) continue
+        const item: ReportProgressItem = { label, value: Math.max(0, Math.min(1, entry.value)) }
+        const detail = optionalReportString(entry.detail, 160)
+        if (detail) item.detail = detail
+        items.push(item)
+      }
+      if (items.length === 0) return null
+      const component: ReportProgressComponent = { type: "progress", items }
+      if (title) component.title = title
+      return component
+    }
+    case "callout": {
+      const text = requiredReportString(raw.text, 2000)
+      if (!text) return null
+      const component: ReportCalloutComponent = {
+        type: "callout",
+        tone: normalizeCalloutTone(raw.tone),
+        text,
+      }
+      if (title) component.title = title
+      return component
+    }
+    case "tabs": {
+      if (!allowTabs || !Array.isArray(raw.tabs)) return null
+      const seen: Record<string, boolean> = {}
+      const tabs: ReportTab[] = []
+      for (const entry of raw.tabs) {
+        if (tabs.length >= 12) break
+        if (!isRecord(entry)) continue
+        const id = requiredReportString(entry.id, 64)
+        const label = requiredReportString(entry.label, 80)
+        if (!id || !label || seen[id]) continue
+        seen[id] = true
+        const components = parseReportComponents(entry.components, detailsDepth, false, REPORT_MAX_NESTED_COMPONENTS)
+        tabs.push({ id, label, components })
+      }
+      if (tabs.length === 0) return null
+      return { type: "tabs", tabs }
+    }
+    case "details": {
+      if (detailsDepth >= REPORT_MAX_DETAILS_DEPTH) return null
+      const label = requiredReportString(raw.label, 160)
+      if (!label) return null
+      const components = parseReportComponents(
+        raw.components,
+        detailsDepth + 1,
+        false,
+        REPORT_MAX_NESTED_COMPONENTS,
+      )
+      const component: ReportDetailsComponent = { type: "details", label, open: raw.open === true, components }
+      return component
+    }
+    default:
+      return null
+  }
+}
+
+function parseReportComponents(
+  raw: unknown,
+  detailsDepth: number,
+  allowTabs: boolean,
+  limit: number,
+): ReportComponent[] {
+  if (!Array.isArray(raw)) return []
+  const components: ReportComponent[] = []
+  for (const entry of raw) {
+    if (components.length >= limit) break
+    const component = parseReportComponent(entry, detailsDepth, allowTabs)
+    if (component) components.push(component)
+  }
+  return components
+}
+
+/** Parse an `ovin-report` code block body into a normalized report, or null when invalid. */
+function parseReport(code: unknown): ReportDoc | null {
+  try {
+    if (typeof code !== "string" || !code.trim()) return null
+    let raw: unknown
+    try {
+      raw = JSON.parse(code)
+    } catch {
+      return null
+    }
+    if (!isRecord(raw)) return null
+    if (raw.version !== 1) return null
+    const title = requiredReportString(raw.title, 160)
+    if (!title) return null
+    if (!Array.isArray(raw.components)) return null
+    const components = parseReportComponents(raw.components, 0, true, 40)
+    if (components.length === 0) return null
+    const report: ReportDoc = { version: 1, title, components }
+    const subtitle = optionalReportString(raw.subtitle, 240)
+    if (subtitle) report.subtitle = subtitle
+    const summary = optionalReportString(raw.summary, 4000)
+    if (summary) report.summary = summary
+    return report
+  } catch {
+    return null
+  }
+}
+
+function reportHash(input: string): string {
+  let first = 0x811c9dc5
+  let second = 0x9e3779b1
+  for (let index = 0; index < input.length; index += 1) {
+    const code = input.charCodeAt(index)
+    first = Math.imul(first ^ code, 0x01000193) >>> 0
+    second = Math.imul(second + code, 0x85ebca6b) >>> 0
+  }
+  return `${first.toString(16).padStart(8, "0")}${second.toString(16).padStart(8, "0")}`
+}
+
+function reportDocumentId(sessionId: string, code: string): string {
+  return `r_${reportHash(`${sessionId}\n${code}`)}`
+}
+
+function isStoredReport(value: unknown): value is StoredReport {
+  if (!isRecord(value)) return false
+  if (typeof value.id !== "string" || !value.id) return false
+  if (typeof value.sessionId !== "string") return false
+  if (typeof value.title !== "string") return false
+  if (typeof value.createdAt !== "number" || typeof value.updatedAt !== "number") return false
+  const report = value.report
+  if (!isRecord(report) || report.version !== 1 || typeof report.title !== "string") return false
+  return Array.isArray(report.components)
+}
+
+function truncateReportLabel(value: string, max: number): string {
+  if (value.length <= max) return value
+  return `${value.slice(0, Math.max(1, max - 1))}…`
+}
+
 // Window half ------------------------------------------------------------------------------------
 
 export default plugin.defineWindow((ctx) => {
@@ -321,11 +846,18 @@ export default plugin.defineWindow((ctx) => {
   const Dialog = ctx.GetService("Dialog")
   const Toast = ctx.GetService("Toast")
   const App = ctx.GetService("App")
+  const Layout = ctx.GetService("Layout")
+  const Store = ctx.GetService("Store")
 
   const changed = ctx.CreateSignal()
   const nameEditor = ctx.CreateEditor("")
   const modelEditor = ctx.CreateEditor("")
   const systemEditor = ctx.CreateEditor("")
+  const editNameEditor = ctx.CreateEditor("")
+  const editModelEditor = ctx.CreateEditor("")
+  const editSystemEditor = ctx.CreateEditor("")
+  const editColorEditor = ctx.CreateEditor("")
+  const searchEditor = ctx.CreateEditor("")
 
   let disposed = false
   let windowVisible = true
@@ -348,6 +880,26 @@ export default plugin.defineWindow((ctx) => {
     submitAttempt: 0,
     error: "",
     nameInvalid: false,
+    iconPick: "",
+    modelPick: "",
+    models: [],
+    modelsFor: "",
+    modelsLoading: false,
+    modelsError: "",
+    modelsAttempt: 0,
+  }
+
+  let edit: EditBotForm = {
+    attempt: 0,
+    server: "",
+    botId: "",
+    botName: "",
+    submitting: false,
+    submitAttempt: 0,
+    error: "",
+    nameInvalid: false,
+    colorInvalid: false,
+    iconPick: "",
     modelPick: "",
     models: [],
     modelsFor: "",
@@ -357,6 +909,14 @@ export default plugin.defineWindow((ctx) => {
   }
 
   const disposers: Array<() => void> = []
+
+  // Reports: persisted in the app-wide Store (both halves and windows share the value) and UI
+  // interaction state kept per report + component path for the lifetime of this window.
+  const reportsStore = Store.Value<StoredReport[]>(REPORT_STORE_KEY, [])
+  const tableSorts = new Map<string, { key: string; dir: "asc" | "desc" }>()
+  const activeTabs = new Map<string, string>()
+  const detailsOpen = new Map<string, boolean>()
+  const selectedReports = new Map<string, string>()
 
   function bump(): void {
     if (!disposed) changed.Fire()
@@ -725,9 +1285,7 @@ export default plugin.defineWindow((ctx) => {
     } catch {}
   }
 
-  function openDashboard(): void {
-    closeOpenDialog()
-    refreshReadyServers()
+  function openDashboardDialog(): void {
     try {
       Dialog.Open(DIALOG_DASHBOARD)
     } catch (error) {
@@ -735,6 +1293,25 @@ export default plugin.defineWindow((ctx) => {
         Toast.Error("Could not open Bots", describeError(error))
       } catch {}
     }
+  }
+
+  /**
+   * Open the dedicated Bots panel in a session route; on other routes (or if
+   * the panel cannot open) fall back to the dashboard dialog so it always works.
+   */
+  function openBotsInterface(): void {
+    closeOpenDialog()
+    refreshReadyServers()
+    let opened = false
+    try {
+      if (App.Route().kind === "session") {
+        Layout.OpenPanel(PANEL_BOTS)
+        opened = true
+      }
+    } catch {
+      opened = false
+    }
+    if (!opened) openDashboardDialog()
   }
 
   async function openBotChat(server: ServerView, bot: BotInfo): Promise<void> {
@@ -847,6 +1424,7 @@ export default plugin.defineWindow((ctx) => {
       submitAttempt: form.submitAttempt + 1,
       error: "",
       nameInvalid: false,
+      iconPick: "",
       modelPick: "",
       models: [],
       modelsFor: "",
@@ -949,6 +1527,7 @@ export default plugin.defineWindow((ctx) => {
     if (model) input.model = model
     const system = editorText(systemEditor).trim()
     if (system) input.system = system
+    if (form.iconPick) input.icon = form.iconPick
     form.submitting = true
     form.error = ""
     form.submitAttempt += 1
@@ -988,7 +1567,365 @@ export default plugin.defineWindow((ctx) => {
     bump()
   }
 
+  // Edit bot dialog state ----------------------------------------------------------------------
+
+  function resetEditBotForm(): void {
+    edit = {
+      attempt: edit.attempt + 1,
+      server: "",
+      botId: "",
+      botName: "",
+      submitting: false,
+      submitAttempt: edit.submitAttempt + 1,
+      error: "",
+      nameInvalid: false,
+      colorInvalid: false,
+      iconPick: "",
+      modelPick: "",
+      models: [],
+      modelsFor: "",
+      modelsLoading: false,
+      modelsError: "",
+      modelsAttempt: edit.modelsAttempt + 1,
+    }
+    try {
+      editNameEditor.SetText("")
+    } catch {}
+    try {
+      editModelEditor.SetText("")
+    } catch {}
+    try {
+      editSystemEditor.SetText("")
+    } catch {}
+    try {
+      editColorEditor.SetText("")
+    } catch {}
+  }
+
+  function fetchEditModels(serverKey: string): void {
+    edit.modelsAttempt += 1
+    const attempt = edit.modelsAttempt
+    edit.modelsFor = serverKey
+    edit.models = []
+    edit.modelsError = ""
+    edit.modelsLoading = serverKey.length > 0
+    if (!serverKey) {
+      bump()
+      return
+    }
+    bump()
+    task.spawn(async () => {
+      let options: ModelOption[] = []
+      let failure = ""
+      try {
+        const directory = hintFor(serverKey) || (await resolveDirectory(serverKey))
+        const requestOptions: ServerRequestOptions = { server: serverKey, timeout: REQUEST_TIMEOUT_S }
+        if (directory) requestOptions.directory = directory
+        const res = await Server.RequestAsync("GET", "/api/model", undefined, requestOptions)
+        if (disposed || edit.modelsAttempt !== attempt) return
+        if (!res || res.ok !== true) {
+          failure = "Could not load models from this server."
+        } else {
+          options = extractModels(res.json)
+          if (options.length === 0) failure = "No models reported by this server. Enter a model reference manually."
+        }
+      } catch {
+        if (disposed || edit.modelsAttempt !== attempt) return
+        failure = "Could not load models from this server."
+      }
+      if (disposed || edit.modelsAttempt !== attempt) return
+      edit.models = options
+      edit.modelsLoading = false
+      edit.modelsError = failure
+      bump()
+    })
+  }
+
+  function openEditBotDialog(server: ServerView, bot: BotInfo): void {
+    resetEditBotForm()
+    edit.server = server.key
+    edit.botId = bot.id
+    edit.botName = bot.name
+    const icon = bot.icon ? bot.icon.trim().toLowerCase() : ""
+    edit.iconPick = isBotIconName(icon) ? icon : ""
+    try {
+      editNameEditor.SetText(bot.name)
+    } catch {}
+    try {
+      editModelEditor.SetText(bot.model ?? "")
+    } catch {}
+    try {
+      editSystemEditor.SetText(bot.system ?? "")
+    } catch {}
+    try {
+      editColorEditor.SetText(bot.color ?? "")
+    } catch {}
+    fetchEditModels(server.key)
+    try {
+      Dialog.Open(DIALOG_EDIT_BOT, { server: server.key, botId: bot.id })
+    } catch (error) {
+      try {
+        Toast.Error("Could not open Edit bot", describeError(error))
+      } catch {}
+    }
+  }
+
+  function closeEditBotDialog(): void {
+    closeOpenDialog()
+    resetEditBotForm()
+    bump()
+  }
+
+  function setEditColor(value: string): void {
+    if (edit.submitting) return
+    try {
+      editColorEditor.SetText(value)
+    } catch {}
+    edit.colorInvalid = false
+    if (edit.error) edit.error = ""
+    bump()
+  }
+
+  async function submitEditBot(): Promise<void> {
+    if (edit.submitting || disposed) return
+    const servers = snapshotServers()
+    const server = servers.find((item) => item.key === edit.server)
+    const name = editorText(editNameEditor).trim()
+    const model = editorText(editModelEditor).trim()
+    const system = editorText(editSystemEditor).trim()
+    const color = editorText(editColorEditor).trim()
+    edit.nameInvalid = name.length === 0
+    edit.colorInvalid = color.length > 0 && !BOT_COLOR_RE.test(color)
+    if (!server) {
+      edit.error = "The server for this bot is no longer available."
+      bump()
+      return
+    }
+    if (!edit.botId) {
+      edit.error = "This bot is no longer available."
+      bump()
+      return
+    }
+    if (!name) {
+      edit.error = "Enter a name for the bot."
+      bump()
+      try {
+        editNameEditor.Focus()
+      } catch {}
+      return
+    }
+    if (edit.colorInvalid) {
+      edit.error = "Enter a hex color like #7c9cff, or leave it blank."
+      bump()
+      try {
+        editColorEditor.Focus()
+      } catch {}
+      return
+    }
+    const input: Record<string, unknown> = {
+      id: edit.botId,
+      name,
+      icon: edit.iconPick ? edit.iconPick : null,
+      color: color ? color : null,
+      model: model ? model : null,
+      system: system ? system : null,
+    }
+    edit.submitting = true
+    edit.error = ""
+    edit.submitAttempt += 1
+    const attempt = edit.submitAttempt
+    const serverKey = server.key
+    bump()
+    let failure = ""
+    let updatedName = name
+    try {
+      const res = await rpcForServer<{ bot?: unknown }>(serverKey, "updateBot", input)
+      if (edit.submitAttempt !== attempt) return
+      if (!res.ok) {
+        failure =
+          res.kind === "unavailable"
+            ? `opencode-bot is not available on ${server.name}.`
+            : res.message || "Could not update the bot."
+      } else {
+        const updated = isRecord(res.data) ? normalizeBot((res.data as { bot?: unknown }).bot) : null
+        if (updated) updatedName = updated.name
+        else failure = `${server.name} did not return the updated bot.`
+      }
+    } catch (error) {
+      if (edit.submitAttempt !== attempt) return
+      failure = describeError(error)
+    }
+    if (disposed || edit.submitAttempt !== attempt) return
+    edit.submitting = false
+    if (failure) {
+      edit.error = failure
+      bump()
+      return
+    }
+    resetEditBotForm()
+    closeOpenDialog()
+    try {
+      Toast.Success("Bot updated", `${updatedName} was updated on ${server.name}.`)
+    } catch {}
+    refreshServer(serverKey)
+    bump()
+  }
+
+  // Bots search and summary --------------------------------------------------------------------
+
+  function currentSearchTokens(): string[] {
+    return searchTokens(editorText(searchEditor))
+  }
+
+  function clearBotsSearch(): void {
+    try {
+      searchEditor.SetText("")
+    } catch {}
+    bump()
+  }
+
+  function countBots(servers: ServerView[], tokens: string[]): { total: number; matching: number } {
+    let total = 0
+    let matching = 0
+    for (const server of servers) {
+      if (server.state !== "ready") continue
+      const rt = runtimes[server.key]
+      if (!rt) continue
+      for (const bot of rt.bots) {
+        total += 1
+        if (botMatchesTokens(bot, server, tokens)) matching += 1
+      }
+    }
+    return { total, matching }
+  }
+
+  function botSummary(servers: ServerView[]): string {
+    let bots = 0
+    let busy = 0
+    let running = 0
+    for (const server of servers) {
+      if (server.state !== "ready") continue
+      const rt = runtimes[server.key]
+      if (!rt) continue
+      for (const bot of rt.bots) {
+        bots += 1
+        if (bot.busy) busy += 1
+        running += bot.counts.running
+      }
+    }
+    const parts: string[] = [`${bots} bot${bots === 1 ? "" : "s"}`]
+    if (busy > 0) parts.push(`${busy} busy`)
+    if (running > 0) parts.push(`${running} running task${running === 1 ? "" : "s"}`)
+    parts.push(`${servers.length} server${servers.length === 1 ? "" : "s"}`)
+    return parts.join(" · ")
+  }
+
+  function buildBotsSearchField(): UiNode {
+    const text = editorText(searchEditor)
+    return ui.field({
+      key: "search",
+      grow: 1,
+      shrink: true,
+      minW: 0,
+      editor: searchEditor,
+      icon: "magnifying-glass",
+      placeholder: "Search bots…",
+      clearable: text.length > 0,
+    })
+  }
+
   // Shared node builders -----------------------------------------------------------------------
+
+  /**
+   * Visual bot-icon picker shared by the New bot and Edit bot dialogs: the current
+   * selection is named in the field header and highlighted on its tile (accent
+   * border, tinted fill and check mark). Tiles wrap on narrow dialog widths.
+   */
+  function buildBotIconPicker(
+    view: View,
+    selected: string,
+    disabled: boolean,
+    onPick: (value: string) => void,
+  ): UiNode {
+    const chosen = botIconPickGlyph(selected)
+    const chosenValue = chosen === "mascot" ? "" : chosen
+    const option = (value: string, label: string): UiNode => {
+      const active = chosenValue === value
+      const glyph = botIconPickGlyph(value)
+      return ui.col(
+        {
+          key: `icon-${value || "auto"}`,
+          minW: 64,
+          maxW: 88,
+          grow: 1,
+          shrink: true,
+          gap: 2,
+          px: 6,
+          py: 6,
+          radius: 8,
+          fill: active ? "accent-subtle" : "bg-weak",
+          border: active ? "accent" : "border-base",
+          borderWidth: active ? 2 : 1,
+          selected: active,
+          role: "button",
+          focusable: true,
+          label: `Use ${label} icon`,
+          help: value ? `Use the ${label} glyph` : "Automatic: uses the mascot mark",
+          cursor: disabled ? "not-allowed" : "pointer",
+          opacity: disabled ? 0.55 : 1,
+          disabled,
+          hover: active || disabled ? undefined : "surface-hover",
+          press: disabled ? undefined : "surface-press",
+          onPress: view.Handler(() => {
+            if (disabled) return
+            onPick(value)
+          }),
+        },
+        [
+          ui.icon(glyph, { key: "glyph", size: 18, color: active ? "accent" : "icon-base" }),
+          ui.row({ key: "label-row", w: "full", align: "center", justify: "center", gap: 3, minW: 0 }, [
+            ui.text(label, {
+              key: "label",
+              size: 11,
+              weight: active ? "semibold" : "regular",
+              color: active ? "text-strong" : "text-weak",
+              truncate: true,
+              shrink: true,
+              minW: 0,
+            }),
+            active ? ui.icon("circle-check", { key: "check", size: 10, color: "accent" }) : null,
+          ]),
+        ],
+      )
+    }
+    const chosenLabel = botIconPickLabel(selected)
+    return ui.col({ key: "field-icon", w: "full", gap: 4 }, [
+      ui.row({ key: "label-row", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+        ui.text("Icon (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.badge({
+          key: "picked",
+          text: chosenLabel,
+          variant: "accent",
+          icon: botIconPickGlyph(selected),
+          help: `Selected icon: ${chosenLabel}`,
+        }),
+      ]),
+      ui.row(
+        {
+          key: "picker",
+          w: "full",
+          align: "start",
+          gap: 6,
+          wrap: true,
+          minW: 0,
+          role: "group",
+          label: "Choose bot icon",
+        },
+        [option("", "Auto"), ...BOT_ICON_NAMES.map((name) => option(name, BOT_ICON_LABELS[name]))],
+      ),
+      ui.text("Auto uses the mascot mark.", { key: "hint", size: 11, color: "text-muted", wrap: true }),
+    ])
+  }
 
   function actionButton(view: View, key: string, label: string, icon: IconName, variant: ButtonVariant, onPress: () => void): UiNode {
     return ui.button({
@@ -1006,7 +1943,12 @@ export default plugin.defineWindow((ctx) => {
   function buildBotCard(view: View, server: ServerView, bot: BotInfo): UiNode {
     const opening = pendingActions[`open:${server.key}:${bot.id}`] === true
     const deleting = pendingActions[`delete:${server.key}:${bot.id}`] === true
+    const actionPending = Object.keys(pendingActions).some(
+      (key) => pendingActions[key] === true && key.endsWith(`:${server.key}:${bot.id}`),
+    )
     const counts = bot.counts
+    const pct = contextPercent(bot.context)
+    const persona = personaPreview(bot.system)
     const stats: (UiNode | null)[] = []
     if (counts.running > 0) stats.push(ui.badge({ key: "st-running", text: `${counts.running} running`, variant: "accent" }))
     if (counts.queued > 0) stats.push(ui.badge({ key: "st-queued", text: `${counts.queued} queued`, variant: "neutral" }))
@@ -1017,7 +1959,11 @@ export default plugin.defineWindow((ctx) => {
     return ui.col(
       {
         key: `bot-${server.key}-${bot.id}`,
-        w: "full",
+        w: BOT_CARD_MIN_WIDTH,
+        minW: BOT_CARD_MIN_WIDTH,
+        maxW: BOT_CARD_MAX_WIDTH,
+        grow: 1,
+        shrink: true,
         gap: 6,
         pad: 10,
         radius: 8,
@@ -1026,58 +1972,138 @@ export default plugin.defineWindow((ctx) => {
         borderWidth: 1,
       },
       [
-        ui.row({ key: "top", w: "full", align: "center", gap: 6 }, [
-          ui.box({ key: "dot", w: 8, h: 8, radius: 4, fill: botDotColor(bot) }),
-          ui.text(bot.name, { key: "name", size: 13, weight: "semibold", color: "text-strong", truncate: true, shrink: true }),
-          bot.busy ? ui.pill({ key: "busy", text: "busy", tone: "accent" }) : null,
-          bot.active
-            ? ui.badge({ key: "active", text: "active", variant: "accent", help: "The active bot on this server" })
-            : null,
-          ui.spacer({ key: "spacer" }),
-          ui.badge({
-            key: "server",
-            text: server.name,
-            variant: "subtle",
-            icon: server.isLocal ? "monitor" : "server",
-          }),
-          server.label ? ui.badge({ key: "server-label", text: server.label, variant: "neutral" }) : null,
+        ui.row({ key: "top", w: "full", align: "center", gap: 8, minW: 0 }, [
+          botAvatar(bot, 32, { key: "avatar" }),
+          ui.col({ key: "heading", grow: 1, shrink: true, minW: 0, gap: 3 }, [
+            ui.row({ key: "name-row", w: "full", align: "center", gap: 4, wrap: false, minW: 0 }, [
+              ui.text(bot.name, {
+                key: "name",
+                size: 13,
+                weight: "semibold",
+                color: "text-strong",
+                truncate: true,
+                grow: 1,
+                shrink: true,
+                minW: 0,
+                help: bot.name,
+              }),
+              bot.busy ? ui.pill({ key: "busy", text: "busy", tone: "accent" }) : null,
+              bot.active
+                ? ui.badge({ key: "active", text: "active", variant: "accent", help: "The active bot on this server" })
+                : null,
+            ]),
+            ui.row({ key: "server-row", w: "full", align: "center", gap: 4, wrap: true, minW: 0 }, [
+              ui.badge({
+                key: "server",
+                text: server.name,
+                variant: "subtle",
+                icon: server.isLocal ? "monitor" : "server",
+                help: `${server.name}${server.label ? ` · ${server.label}` : ""} (${server.isLocal ? "local" : "remote"})`,
+              }),
+            ]),
+          ]),
         ]),
-        ui.text(botMeta(bot), { key: "meta", size: 11, color: "text-weak", truncate: true, help: botMetaHelp(bot) }),
-        ui.row({ key: "stats", w: "full", align: "center", gap: 4, wrap: true }, stats),
-        ui.row({ key: "actions", w: "full", align: "center", gap: 6, pt: 2 }, [
+        ui.row({ key: "meta-row", w: "full", align: "center", gap: 5, minW: 0 }, [
+          ui.text(botMeta(bot), {
+            key: "meta",
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            help: botMetaHelp(bot),
+          }),
+          persona
+            ? ui.icon("prompt", {
+                key: "persona",
+                size: 12,
+                color: "icon-weak",
+                shrink: false,
+                help: `Persona: ${persona}`,
+              })
+            : null,
+        ]),
+        pct === null
+          ? null
+          : ui.progressBar({
+              key: "context-bar",
+              w: "full",
+              value: pct,
+              max: 100,
+              height: 3,
+              tone: pct >= 90 ? "danger" : pct >= 75 ? "warning" : "accent",
+              label: `Context usage ${Math.round(pct)}%`,
+              help: `Context usage: ${Math.round(pct)}%`,
+            }),
+        ui.row({ key: "stats", w: "full", align: "center", gap: 4, wrap: true, minW: 0 }, stats),
+        ui.row({ key: "actions", w: "full", align: "center", gap: 6, pt: 2, wrap: true, minW: 0 }, [
           ui.button({
             key: "open",
             text: "Open chat",
             icon: "comment",
             variant: "primary",
             size: "small",
+            grow: 1,
             loading: opening,
             disabled: deleting,
             onPress: view.Handler(() => {
               void openBotChat(server, bot)
             }),
           }),
-          ui.spacer({ key: "spacer" }),
-          ui.button({
-            key: "delete",
-            text: "Delete",
-            icon: "trash",
+          ui.iconButton({
+            key: "edit",
+            icon: "edit",
+            label: `Edit ${bot.name}`,
+            help: `Edit ${bot.name}`,
             variant: "ghost-muted",
             size: "small",
-            loading: deleting,
-            disabled: opening,
+            shrink: false,
+            disabled: actionPending,
             onPress: view.Handler(() => {
-              void deleteBot(server, bot)
+              openEditBotDialog(server, bot)
             }),
           }),
+          deleting
+            ? ui.box(
+                {
+                  key: "delete",
+                  w: 26,
+                  h: 26,
+                  center: true,
+                  align: "center",
+                  justify: "center",
+                  shrink: false,
+                  role: "status",
+                  label: `Deleting ${bot.name}`,
+                  help: `Deleting ${bot.name}…`,
+                },
+                [ui.loader({ key: "loader", size: 12 })],
+              )
+            : ui.iconButton({
+                key: "delete",
+                icon: "trash",
+                label: `Delete ${bot.name}`,
+                help: `Delete ${bot.name}`,
+                variant: "ghost-muted",
+                size: "small",
+                shrink: false,
+                disabled: opening,
+                onPress: view.Handler(() => {
+                  void deleteBot(server, bot)
+                }),
+              }),
         ]),
       ],
     )
   }
 
-  function renderServerSection(view: View, server: ServerView, activeKey: string): UiNode {
+  function renderServerSection(view: View, server: ServerView, activeKey: string, tokens: string[]): UiNode {
     const active = server.current || server.key === activeKey
     const rt = server.state === "ready" ? runtimes[server.key] : undefined
+    const filtering = tokens.length > 0
+    const visibleBots = rt && filtering ? rt.bots.filter((bot) => botMatchesTokens(bot, server, tokens)) : rt ? rt.bots : []
+    const query = editorText(searchEditor).trim()
     const body: (UiNode | null)[] = []
     if (server.state !== "ready") {
       body.push(ui.text(serverStateLabel(server.state), { key: "state", size: 12, color: "text-weak", wrap: true }))
@@ -1114,26 +2140,60 @@ export default plugin.defineWindow((ctx) => {
       if (rt.phase === "error") {
         body.push(ui.text(rt.error || "Could not refresh bots.", { key: "error", size: 12, color: "status-danger", wrap: true }))
       }
-      for (const bot of rt.bots) body.push(buildBotCard(view, server, bot))
+      if (visibleBots.length === 0) {
+        body.push(
+          ui.text(`No bots match "${query}" on this server.`, {
+            key: "no-match",
+            size: 12,
+            color: "text-weak",
+            wrap: true,
+          }),
+        )
+      } else {
+        body.push(
+          ui.row(
+            { key: "bot-row", w: "full", gap: 8, align: "start", wrap: true, minW: 0 },
+            visibleBots.map((bot) => buildBotCard(view, server, bot)),
+          ),
+        )
+      }
     }
     const canCreate = server.state === "ready" && (!rt || rt.phase !== "unavailable")
-    const header = ui.row({ key: "head", w: "full", align: "center", gap: 6, wrap: false }, [
+    const header = ui.row({ key: "head", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
       ui.serverIndicator({
         key: "indicator",
         health: server.health ?? undefined,
         auth: server.state === "auth",
         connecting: server.state === "starting",
       }),
-      ui.text(server.name, { key: "name", size: 13, weight: "semibold", color: "text-strong", truncate: true, shrink: true }),
-      server.label ? ui.badge({ key: "label", text: server.label, variant: "neutral" }) : null,
-      ui.badge({
-        key: "scope",
-        text: server.isLocal ? "local" : "remote",
-        variant: "subtle",
-        icon: server.isLocal ? "monitor" : "server",
-      }),
-      active ? ui.badge({ key: "active", text: "active", variant: "accent" }) : null,
-      ui.spacer({ key: "spacer" }),
+      ui.row({ key: "server-summary", grow: 1, shrink: true, minW: 0, align: "center", gap: 6, wrap: true }, [
+        ui.text(server.name, {
+          key: "name",
+          size: 13,
+          weight: "semibold",
+          color: "text-strong",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          help: server.name,
+        }),
+        server.label ? ui.badge({ key: "label", text: server.label, variant: "neutral" }) : null,
+        ui.badge({
+          key: "scope",
+          text: server.isLocal ? "local" : "remote",
+          variant: "subtle",
+          icon: server.isLocal ? "monitor" : "server",
+        }),
+        active ? ui.badge({ key: "active", text: "active", variant: "accent" }) : null,
+        filtering && rt && rt.bots.length > 0
+          ? ui.badge({
+              key: "matches",
+              text: `${visibleBots.length}/${rt.bots.length}`,
+              variant: "subtle",
+              help: `${visibleBots.length} of ${rt.bots.length} bots match the search`,
+            })
+          : null,
+      ]),
       canCreate
         ? actionButton(view, "new", "New bot", "plus", "ghost-muted", () => openNewBotDialog(server.key))
         : null,
@@ -1153,9 +2213,9 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
-  function buildDashboard(view: View, inDialog: boolean, servers: ServerView[], activeKey: string): UiNode {
+  function buildDashboardActions(view: View, servers: ServerView[]): UiNode {
     const readyCount = servers.filter((server) => server.state === "ready").length
-    const actions = ui.row({ key: "actions", align: "center", gap: 6 }, [
+    return ui.row({ key: "actions", align: "center", gap: 6, wrap: true, minW: 0 }, [
       ui.button({
         key: "new",
         text: "New bot",
@@ -1175,6 +2235,11 @@ export default plugin.defineWindow((ctx) => {
         onPress: view.Handler(() => refreshReadyServers()),
       }),
     ])
+  }
+
+  function buildDashboardBody(view: View, servers: ServerView[], activeKey: string): (UiNode | null)[] {
+    const tokens = currentSearchTokens()
+    const readyCount = servers.filter((server) => server.state === "ready").length
     const body: (UiNode | null)[] = []
     if (servers.length === 0) {
       body.push(
@@ -1189,6 +2254,29 @@ export default plugin.defineWindow((ctx) => {
         ]),
       )
     } else {
+      if (tokens.length > 0) {
+        const counts = countBots(servers, tokens)
+        body.push(
+          ui.row({ key: "filter-summary", w: "full", align: "center", gap: 8, wrap: true, minW: 0 }, [
+            ui.text(`Showing ${counts.matching} of ${counts.total} bot${counts.total === 1 ? "" : "s"}`, {
+              key: "text",
+              size: 11,
+              color: "text-weak",
+              grow: 1,
+              shrink: true,
+              minW: 0,
+              truncate: true,
+            }),
+            ui.button({
+              key: "clear",
+              text: "Clear search",
+              variant: "ghost-muted",
+              size: "small",
+              onPress: view.Handler(() => clearBotsSearch()),
+            }),
+          ]),
+        )
+      }
       if (readyCount === 0) {
         body.push(
           ui.text("No server is ready yet. Bots appear here once a connection is up.", {
@@ -1199,8 +2287,14 @@ export default plugin.defineWindow((ctx) => {
           }),
         )
       }
-      for (const server of servers) body.push(renderServerSection(view, server, activeKey))
+      for (const server of servers) body.push(renderServerSection(view, server, activeKey, tokens))
     }
+    return body
+  }
+
+  function buildDashboard(view: View, inDialog: boolean, servers: ServerView[], activeKey: string): UiNode {
+    const actions = buildDashboardActions(view, servers)
+    const body = buildDashboardBody(view, servers, activeKey)
     if (inDialog) {
       return ui.col({ key: "opencode-bot-dashboard-dialog", w: "full", h: "full", fill: "bg-base" }, [
         ui.dialogHeader({
@@ -1208,14 +2302,20 @@ export default plugin.defineWindow((ctx) => {
           title: "Bots",
           description: "Every opencode-bot across your connected servers, grouped by where it runs.",
         }),
-        ui.row({ key: "toolbar", w: "full", align: "center", gap: 8, px: 16, pb: 6 }, [
-          ui.text(`${servers.length} server${servers.length === 1 ? "" : "s"}`, {
+        ui.row({ key: "toolbar", w: "full", align: "center", gap: 8, px: 16, pb: 6, wrap: true, minW: 0 }, [
+          buildBotsSearchField(),
+          actions,
+        ]),
+        ui.row({ key: "summary", w: "full", align: "center", gap: 8, px: 16, pb: 6, minW: 0 }, [
+          ui.text(botSummary(servers), {
             key: "count",
             size: 11,
             color: "text-weak",
+            truncate: true,
             grow: 1,
+            shrink: true,
+            minW: 0,
           }),
-          actions,
         ]),
         ui.col(
           { key: "body", w: "full", grow: 1, shrink: true, minH: 0, gap: 12, px: 16, pt: 4, pb: 14, scrollY: true },
@@ -1224,10 +2324,20 @@ export default plugin.defineWindow((ctx) => {
       ])
     }
     return ui.col({ key: "opencode-bot-home", w: "full", gap: 10, pb: 8 }, [
-      ui.row({ key: "home-head", w: "full", align: "center", gap: 8, pt: 4 }, [
+      ui.row({ key: "home-head", w: "full", align: "center", gap: 8, pt: 4, wrap: true, minW: 0 }, [
         ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
-          ui.text("Bots", { key: "title", size: 14, weight: "semibold", color: "text-strong" }),
-          ui.text("Your bots across every connected server.", { key: "sub", size: 11, color: "text-weak", truncate: true }),
+          ui.row({ key: "title-row", align: "center", gap: 6, minW: 0 }, [
+            ui.icon("mascot", { key: "icon", size: 16, color: "accent", shrink: false }),
+            ui.text("Bots", { key: "title", size: 14, weight: "semibold", color: "text-strong" }),
+          ]),
+          ui.text("Your bots across every connected server.", {
+            key: "sub",
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            shrink: true,
+            minW: 0,
+          }),
         ]),
         actions,
       ]),
@@ -1235,10 +2345,56 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  function buildBotsPanel(view: View, servers: ServerView[], activeKey: string): UiNode {
+    const actions = buildDashboardActions(view, servers)
+    const body = buildDashboardBody(view, servers, activeKey)
+    const brand = ui.box(
+      {
+        key: "brand",
+        w: 32,
+        h: 32,
+        radius: 16,
+        fill: "bg-weak",
+        border: "border-base",
+        borderWidth: 1,
+        center: true,
+        align: "center",
+        justify: "center",
+        shrink: false,
+      },
+      [ui.icon("mascot", { key: "glyph", size: 19, color: "accent" })],
+    )
+    return ui.col({ key: "opencode-bot-panel", w: "full", h: "full", fill: "bg-base", gap: 0 }, [
+      ui.row({ key: "head", w: "full", align: "center", gap: 8, px: 14, pt: 12, pb: 6, wrap: true, minW: 0 }, [
+        brand,
+        ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+          ui.text("Bots", { key: "title", size: 15, weight: "semibold", color: "text-strong" }),
+          ui.text(botSummary(servers), {
+            key: "sub",
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            shrink: true,
+            minW: 0,
+            help: "Your bots across every connected server.",
+          }),
+        ]),
+      ]),
+      ui.row({ key: "toolbar", w: "full", align: "center", gap: 8, px: 14, pb: 8, wrap: true, minW: 0 }, [
+        buildBotsSearchField(),
+        actions,
+      ]),
+      ui.col(
+        { key: "body", w: "full", grow: 1, shrink: true, minH: 0, gap: 12, px: 14, pt: 4, pb: 14, scrollY: true },
+        body,
+      ),
+    ])
+  }
+
   function renderDashboardDialog(view: View): UiNode | null {
     const servers = snapshotServers()
     const activeKey = currentServerKey(servers)
-    const version = `dialog|${changed.Version()}|${activeKey}|${serverSignature(servers)}`
+    const version = `dialog|${changed.Version()}|${searchEditor.Version()}|${editorText(searchEditor)}|${activeKey}|${serverSignature(servers)}`
     return view.Memo("opencode-bot.dashboard", version, () => buildDashboard(view, true, servers, activeKey))
   }
 
@@ -1246,49 +2402,139 @@ export default plugin.defineWindow((ctx) => {
     noteSlotProps(props)
     const servers = snapshotServers()
     const activeKey = props.server || currentServerKey(servers)
-    const version = `home|${changed.Version()}|${activeKey}|${props.directory ?? ""}|${serverSignature(servers)}`
+    const version = `home|${changed.Version()}|${searchEditor.Version()}|${editorText(searchEditor)}|${activeKey}|${props.directory ?? ""}|${serverSignature(servers)}`
     return view.Memo("opencode-bot.home", version, () => buildDashboard(view, false, servers, activeKey))
+  }
+
+  function renderBotsPanel(view: View, props: PanelProps): UiNode | null {
+    const servers = snapshotServers()
+    const activeKey = currentServerKey(servers)
+    noteSlotProps({ server: activeKey, directory: props.directory })
+    const version = `panel|${changed.Version()}|${searchEditor.Version()}|${editorText(searchEditor)}|${activeKey}|${props.directory ?? ""}|${serverSignature(servers)}`
+    return view.Memo("opencode-bot.panel", version, () => buildBotsPanel(view, servers, activeKey))
   }
 
   // Sidebar section ----------------------------------------------------------------------------
 
-  function buildSidebarBot(view: View, server: ServerView, bot: BotInfo): UiNode {
+  function collectMainBots(servers: ServerView[]): MainBotEntry[] {
+    const entries: MainBotEntry[] = []
+    for (const server of servers) {
+      if (server.state !== "ready") continue
+      const rt = runtimes[server.key]
+      if (!rt || rt.bots.length === 0) continue
+      for (const bot of rt.bots) entries.push({ server, bot })
+    }
+    entries.sort((a, b) => {
+      if (a.bot.active !== b.bot.active) return a.bot.active ? -1 : 1
+      if (a.bot.busy !== b.bot.busy) return a.bot.busy ? -1 : 1
+      const aPending = a.bot.counts.running + a.bot.counts.queued + a.bot.counts.scheduled > 0 ? 1 : 0
+      const bPending = b.bot.counts.running + b.bot.counts.queued + b.bot.counts.scheduled > 0 ? 1 : 0
+      if (aPending !== bPending) return bPending - aPending
+      if (a.bot.updatedAt !== b.bot.updatedAt) return b.bot.updatedAt - a.bot.updatedAt
+      const byName = a.bot.name.localeCompare(b.bot.name)
+      if (byName !== 0) return byName
+      return a.server.name.localeCompare(b.server.name)
+    })
+    return entries
+  }
+
+  function buildSidebarBotTile(view: View, server: ServerView, bot: BotInfo): UiNode {
     const pending = pendingActions[`open:${server.key}:${bot.id}`] === true
-    return ui.row(
+    const flags: (UiNode | null)[] = []
+    if (bot.active) flags.push(ui.box({ key: "active", w: 6, h: 6, radius: 3, fill: "accent", help: "Active bot" }))
+    if (bot.busy) flags.push(ui.loader({ key: "busy", size: 8 }))
+    if (pending) flags.push(ui.loader({ key: "pending", size: 8 }))
+    const help = [
+      `${bot.name} · ${server.name} (${server.isLocal ? "local" : "remote"})`,
+      bot.active ? "active" : "",
+      bot.busy ? "busy" : "",
+      botMeta(bot),
+      "Open chat",
+    ]
+      .filter((part) => part.length > 0)
+      .join(" · ")
+    return ui.col(
       {
         key: `bot-${server.key}-${bot.id}`,
-        w: "full",
+        w: 50,
+        shrink: false,
         align: "center",
-        gap: 6,
-        px: 6,
+        gap: 2,
         py: 4,
-        radius: 6,
+        px: 2,
+        radius: 8,
         hover: "surface-hover",
         cursor: "pointer",
         focusable: true,
         role: "button",
         label: `${bot.name} on ${server.name}. Open chat.`,
-        help: `Open ${bot.name} chat on ${server.name}`,
+        help,
         onPress: view.Handler(() => {
           void openBotChat(server, bot)
         }),
       },
       [
-        ui.box({ key: "dot", w: 7, h: 7, radius: 4, fill: botDotColor(bot) }),
-        ui.col({ key: "body", grow: 1, shrink: true, minW: 0, gap: 1 }, [
-          ui.row({ key: "line", align: "center", gap: 4, minW: 0 }, [
-            ui.text(bot.name, { key: "name", size: 12, weight: "medium", color: "text-base", truncate: true, shrink: true }),
-            bot.busy ? ui.pill({ key: "busy", text: "busy", tone: "accent" }) : null,
-            bot.active
-              ? ui.badge({ key: "active", text: "active", variant: "accent", help: "The active bot on this server" })
-              : null,
-            pending ? ui.loader({ key: "loader", size: 10 }) : null,
-          ]),
-          ui.text(botSubtitle(bot), { key: "sub", size: 10, color: "text-weak", truncate: true }),
-        ]),
-        ui.badge({ key: "server", text: serverTag(server), variant: "subtle" }),
+        botAvatar(bot, 34, { key: "avatar" }),
+        ui.text(bot.name, {
+          key: "name",
+          size: 10,
+          weight: bot.active ? "semibold" : "regular",
+          color: bot.active ? "text-strong" : "text-base",
+          truncate: true,
+          w: "full",
+          textAlign: "center",
+        }),
+        ui.row({ key: "flags", w: "full", h: 8, align: "center", justify: "center", gap: 3 }, flags),
       ],
     )
+  }
+
+  /** Compact diagnostic lines kept beneath the main-bot rail when a server has a problem. */
+  function buildSidebarNotices(view: View, servers: ServerView[]): (UiNode | null)[] {
+    const nodes: (UiNode | null)[] = []
+    for (const server of servers) {
+      if (server.state !== "ready") {
+        const label = serverStateLabel(server.state)
+        nodes.push(
+          ui.text(`${server.name}: ${label}`, {
+            key: `notice-state-${server.key}`,
+            size: 10,
+            color: "text-muted",
+            px: 8,
+            truncate: true,
+            help: `${server.name}: ${label}`,
+          }),
+        )
+        continue
+      }
+      const rt = runtimes[server.key]
+      if (!rt) continue
+      if (rt.phase === "unavailable") {
+        nodes.push(
+          ui.text(`${server.name}: opencode-bot not available`, {
+            key: `notice-unavailable-${server.key}`,
+            size: 10,
+            color: "text-muted",
+            px: 8,
+            truncate: true,
+            help: "opencode-bot not available on this server",
+          }),
+        )
+      } else if (rt.phase === "error") {
+        const message = rt.error || "Could not load bots"
+        nodes.push(
+          ui.text(`${server.name}: ${message}`, {
+            key: `notice-error-${server.key}`,
+            size: 10,
+            color: "status-danger",
+            px: 8,
+            truncate: true,
+            help: message,
+          }),
+        )
+      }
+    }
+    return nodes
   }
 
   function buildSidebarServer(view: View, server: ServerView, activeKey: string): UiNode {
@@ -1361,7 +2607,12 @@ export default plugin.defineWindow((ctx) => {
           }),
         )
       }
-      for (const bot of rt.bots) body.push(buildSidebarBot(view, server, bot))
+      body.push(
+        ui.row(
+          { key: "bot-rail", w: "full", gap: 4, align: "start", wrap: false, scrollX: true, pb: 2 },
+          rt.bots.map((bot) => buildSidebarBotTile(view, server, bot)),
+        ),
+      )
     }
     const header = ui.row({ key: "head", w: "full", align: "center", gap: 5 }, [
       ui.serverIndicator({
@@ -1379,10 +2630,51 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function buildSidebar(view: View, servers: ServerView[], activeKey: string): UiNode {
+    const entries = servers.length > 0 ? collectMainBots(servers) : []
+    const busyCount = entries.filter((entry) => entry.bot.busy).length
+    const rail = entries.slice(0, SIDEBAR_MAIN_BOTS)
+    const overflow = entries.length - rail.length
     const nodes: (UiNode | null)[] = []
     nodes.push(
       ui.row({ key: "head", w: "full", align: "center", gap: 4, px: 8, pt: 8, pb: 2 }, [
-        ui.text("Bots", { key: "title", size: 11, weight: "semibold", color: "text-weak", grow: 1 }),
+        ui.icon("mascot", { key: "icon", size: 13, color: "accent", shrink: false }),
+        ui.text("Bots", {
+          key: "title",
+          size: 11,
+          weight: "semibold",
+          color: "text-weak",
+          grow: 1,
+          shrink: true,
+          minW: 0,
+          truncate: true,
+        }),
+        entries.length > 0
+          ? ui.badge({
+              key: "count",
+              text: String(entries.length),
+              variant: "subtle",
+              help: `${entries.length} bot${entries.length === 1 ? "" : "s"} across your servers`,
+            })
+          : null,
+        busyCount > 0
+          ? ui.box({
+              key: "busy",
+              w: 6,
+              h: 6,
+              radius: 3,
+              fill: "accent",
+              shrink: false,
+              help: `${busyCount} bot${busyCount === 1 ? "" : "s"} busy`,
+            })
+          : null,
+        ui.button({
+          key: "more",
+          text: "See more",
+          variant: "ghost-muted",
+          size: "small",
+          help: entries.length > 0 ? `See all ${entries.length} bots across your servers` : "See all bots across your servers",
+          onPress: view.Handler(() => openBotsInterface()),
+        }),
         ui.iconButton({
           key: "new",
           icon: "plus",
@@ -1407,6 +2699,27 @@ export default plugin.defineWindow((ctx) => {
       nodes.push(ui.text("No servers connected", { key: "no-servers", size: 11, color: "text-muted", px: 8, py: 4, wrap: true }))
       return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 4 }, nodes)
     }
+    if (rail.length > 0) {
+      nodes.push(
+        ui.row(
+          { key: "bot-rail", w: "full", gap: 4, px: 6, align: "start", wrap: false, scrollX: true, pb: 1 },
+          rail.map((entry) => buildSidebarBotTile(view, entry.server, entry.bot)),
+        ),
+      )
+      if (overflow > 0) {
+        nodes.push(
+          ui.text(`+${overflow} more`, {
+            key: "more-hint",
+            size: 10,
+            color: "text-muted",
+            px: 8,
+            help: `See all ${entries.length} bots across your servers`,
+          }),
+        )
+      }
+      for (const notice of buildSidebarNotices(view, servers)) nodes.push(notice)
+      return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 6 }, nodes)
+    }
     for (const server of servers) nodes.push(buildSidebarServer(view, server, activeKey))
     return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 6 }, nodes)
   }
@@ -1417,6 +2730,802 @@ export default plugin.defineWindow((ctx) => {
     const activeKey = props.server || currentServerKey(servers)
     const version = `sidebar|${changed.Version()}|${activeKey}|${props.directory ?? ""}|${serverSignature(servers)}`
     return view.Memo("opencode-bot.sidebar", version, () => buildSidebar(view, servers, activeKey))
+  }
+
+  // Reports ------------------------------------------------------------------------------------
+
+  function reportStateKey(reportId: string, path: string): string {
+    return `r:${reportId}:${path}`
+  }
+
+  function setStateValue<K, V>(map: Map<K, V>, key: K, value: V): void {
+    if (!map.has(key) && map.size >= STATE_MAP_CAP) {
+      const oldest = map.keys().next()
+      if (!oldest.done) map.delete(oldest.value)
+    }
+    map.set(key, value)
+  }
+
+  function routeSessionId(): string {
+    try {
+      const route = App.Route()
+      if (route && typeof route.sessionId === "string") return route.sessionId
+    } catch {}
+    return ""
+  }
+
+  function readStoredReports(): StoredReport[] {
+    try {
+      const value = reportsStore.Get()
+      if (!Array.isArray(value)) return []
+      const reports: StoredReport[] = []
+      for (const entry of value) {
+        if (isStoredReport(entry)) reports.push(entry)
+      }
+      return reports
+    } catch {
+      return []
+    }
+  }
+
+  function writeStoredReports(reports: StoredReport[]): void {
+    try {
+      reportsStore.Set(reports)
+    } catch {}
+  }
+
+  function selectReport(sessionId: string, id: string): void {
+    const key = sessionId || ""
+    if (!id) {
+      selectedReports.delete(key)
+      return
+    }
+    setStateValue(selectedReports, key, id)
+  }
+
+  /** Upsert a parsed report (deduped by session + code hash), cap the store at 40 newest, select it. */
+  function storeReport(sessionId: string, code: string, report: ReportDoc): StoredReport {
+    const now = Date.now()
+    const id = reportDocumentId(sessionId, code)
+    const list = readStoredReports()
+    const existing = list.find((item) => item.id === id)
+    const entry: StoredReport = existing
+      ? {
+          id,
+          sessionId: existing.sessionId || sessionId,
+          title: report.title,
+          report,
+          createdAt: existing.createdAt || now,
+          updatedAt: now,
+        }
+      : { id, sessionId, title: report.title, report, createdAt: now, updatedAt: now }
+    const next = [entry, ...list.filter((item) => item.id !== id)]
+    next.sort((a, b) => b.updatedAt - a.updatedAt)
+    writeStoredReports(next.slice(0, REPORT_MAX_STORED))
+    selectReport(entry.sessionId, id)
+    bump()
+    return entry
+  }
+
+  function openReportsPanel(): void {
+    let isSession = false
+    try {
+      isSession = App.Route().kind === "session"
+    } catch {
+      isSession = false
+    }
+    if (!isSession) {
+      try {
+        Toast.Error("Could not open Reports", "Open a chat session first to view its reports.")
+      } catch {}
+      return
+    }
+    try {
+      Layout.OpenPanel(PANEL_REPORTS)
+    } catch (error) {
+      try {
+        Toast.Error("Could not open Reports", describeError(error))
+      } catch {}
+    }
+  }
+
+  function openReportInPanel(sessionId: string | undefined, code: string): void {
+    try {
+      const report = parseReport(code)
+      if (!report) return
+      const sid = sessionId || routeSessionId()
+      storeReport(sid, code, report)
+      openReportsPanel()
+    } catch {}
+  }
+
+  function compareReportCells(a: ReportCell, b: ReportCell): number {
+    if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0
+    if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1
+    return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" })
+  }
+
+  function sortReportRows(
+    rows: Array<Record<string, ReportCell>>,
+    key: string,
+    dir: "asc" | "desc",
+  ): Array<Record<string, ReportCell>> {
+    const factor = dir === "desc" ? -1 : 1
+    return rows.slice().sort((left, right) => {
+      const a = left[key]
+      const b = right[key]
+      const aMissing = a === undefined || a === ""
+      const bMissing = b === undefined || b === ""
+      if (aMissing && bMissing) return 0
+      if (aMissing) return 1
+      if (bMissing) return -1
+      return compareReportCells(a as ReportCell, b as ReportCell) * factor
+    })
+  }
+
+  function metricToneColor(tone: ReportTone): SemanticToken {
+    switch (tone) {
+      case "positive":
+        return "status-success"
+      case "warning":
+        return "status-warning"
+      case "danger":
+        return "status-danger"
+      default:
+        return "text-strong"
+    }
+  }
+
+  function reportColumnAlign(align: ReportAlign | undefined): "start" | "center" | "end" | undefined {
+    if (align === "left") return "start"
+    if (align === "right") return "end"
+    if (align === "center") return "center"
+    return undefined
+  }
+
+  function calloutStyle(tone: ReportCalloutTone): {
+    fill: SemanticToken
+    border: SemanticToken
+    icon: IconName
+    color: SemanticToken
+  } {
+    switch (tone) {
+      case "success":
+        return { fill: "status-success-bg", border: "status-success", icon: "circle-check", color: "status-success" }
+      case "warning":
+        return { fill: "status-warning-bg", border: "status-warning", icon: "warning", color: "status-warning" }
+      case "danger":
+        return { fill: "status-danger-bg", border: "status-danger", icon: "circle-x", color: "status-danger" }
+      default:
+        return { fill: "status-info-bg", border: "status-info", icon: "info", color: "status-info" }
+    }
+  }
+
+  function formatReportNumber(value: number): string {
+    if (!Number.isFinite(value)) return "—"
+    if (Number.isInteger(value)) return String(value)
+    return String(Math.round(value * 100) / 100)
+  }
+
+  function reportSection(key: string, title: string | undefined, body: UiNode[]): UiNode {
+    const children: (UiNode | null)[] = []
+    if (title) children.push(ui.text(title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+    for (const node of body) children.push(node)
+    return ui.col({ key, w: "full", gap: 6 }, children)
+  }
+
+  function logReportError(scope: string, error: unknown): void {
+    try {
+      console.error(`opencode-bot report render (${scope}):`, error)
+    } catch {}
+  }
+
+  /** Visible diagnostic card used when report rendering throws instead of silently dropping the card. */
+  function reportErrorCard(error: unknown): UiNode {
+    return ui.col(
+      {
+        key: "report-error",
+        w: "full",
+        gap: 4,
+        pad: 10,
+        radius: 8,
+        fill: "status-danger-bg",
+        border: "status-danger",
+        borderWidth: 1,
+      },
+      [
+        ui.text("Report render failed", { key: "title", size: 12, weight: "semibold", color: "status-danger" }),
+        ui.text(describeError(error), {
+          key: "message",
+          size: 11,
+          color: "text-weak",
+          wrap: true,
+          selectable: true,
+        }),
+      ],
+    )
+  }
+
+  function renderReportMetrics(component: ReportMetricsComponent, reportId: string, path: string): UiNode {
+    const key = reportStateKey(reportId, path)
+    const tiles = component.items.map((item, index) =>
+      ui.col(
+        {
+          key: `tile-${index}`,
+          gap: 2,
+          pad: 8,
+          radius: 8,
+          fill: "bg-weak",
+          border: "border-base",
+          borderWidth: 1,
+          minW: 112,
+          grow: 1,
+          shrink: true,
+        },
+        [
+          ui.text(item.label, { key: "label", size: 11, color: "text-weak", truncate: true, help: item.label }),
+          ui.text(typeof item.value === "number" ? String(item.value) : item.value, {
+            key: "value",
+            size: 16,
+            weight: "semibold",
+            color: metricToneColor(item.tone),
+            truncate: true,
+          }),
+          item.detail ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true }) : null,
+        ],
+      ),
+    )
+    return reportSection(key, component.title, [
+      ui.row({ key: "tiles", w: "full", gap: 6, wrap: true, align: "stretch" }, tiles),
+    ])
+  }
+
+  /**
+   * Native chart built from basic UiNodes (host `ui.chart` is intentionally not
+   * used for now, for compatibility): one horizontal bar per label (up to 12
+   * rows, evenly sampled for longer series), scaled to the value range.
+   */
+  function renderReportChartFallback(component: ReportChartComponent, key: string): UiNode {
+    const values = component.series[0]?.values ?? []
+    const labels = component.labels ?? []
+    const total = values.length
+    if (total === 0) {
+      return ui.col({ key, w: "full", gap: 4 }, [
+        ui.text("No chart data.", { key: "empty", size: 11, color: "text-muted" }),
+      ])
+    }
+    const maxRows = 12
+    const indices: number[] = []
+    if (total <= maxRows) {
+      for (let index = 0; index < total; index += 1) indices.push(index)
+    } else {
+      const step = (total - 1) / (maxRows - 1)
+      for (let row = 0; row < maxRows; row += 1) {
+        const index = Math.round(row * step)
+        if (indices[indices.length - 1] !== index) indices.push(index)
+      }
+    }
+    let lo = 0
+    let hi = 1
+    if (component.range && component.range.length >= 2) {
+      lo = component.range[0]
+      hi = component.range[1]
+    } else {
+      let min = 0
+      let max = 0
+      for (const value of values) {
+        if (!Number.isFinite(value)) continue
+        if (value < min) min = value
+        if (value > max) max = value
+      }
+      lo = min
+      hi = max
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+      lo = 0
+      hi = 1
+    }
+    const rows: (UiNode | null)[] = []
+    for (const index of indices) {
+      const value = values[index]
+      const label = labels[index] && labels[index].trim() ? labels[index] : `#${index + 1}`
+      const fraction = typeof value === "number" && Number.isFinite(value) ? (value - lo) / (hi - lo) : 0
+      const pct = Math.max(2, Math.min(100, Math.round(fraction * 100)))
+      rows.push(
+        ui.row({ key: `row-${index}`, w: "full", align: "center", gap: 6 }, [
+          ui.text(label, {
+            key: "label",
+            w: 84,
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            help: label,
+            shrink: false,
+          }),
+          ui.box(
+            { key: "track", grow: 1, h: 10, radius: 3, fill: "bg-weak", border: "border-base", borderWidth: 1, shrink: true },
+            [
+              ui.box({
+                key: "bar",
+                w: `${pct}%`,
+                h: "full",
+                radius: 3,
+                fill: typeof value === "number" && value < 0 ? "status-danger" : "accent",
+              }),
+            ],
+          ),
+          ui.text(typeof value === "number" ? formatReportNumber(value) : "—", {
+            key: "value",
+            w: 56,
+            size: 11,
+            color: "text-base",
+            textAlign: "end",
+            truncate: true,
+            tabular: true,
+            shrink: false,
+          }),
+        ]),
+      )
+    }
+    if (total > indices.length) {
+      rows.push(
+        ui.text(`Showing ${indices.length} of ${total} points.`, {
+          key: "sampled",
+          size: 11,
+          color: "text-muted",
+        }),
+      )
+    }
+    if (component.series.length > 1) {
+      const name = component.series[0].name || "Series 1"
+      rows.push(ui.text(`First series only · ${name}`, { key: "series-hint", size: 11, color: "text-muted" }))
+    }
+    return ui.col({ key, w: "full", gap: 4 }, rows)
+  }
+
+  function renderReportChart(component: ReportChartComponent, reportId: string, path: string): UiNode {
+    const key = reportStateKey(reportId, path)
+    const children: (UiNode | null)[] = []
+    if (component.title) {
+      children.push(ui.text(component.title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+    }
+    children.push(renderReportChartFallback(component, `${key}/bars`))
+    return ui.col({ key, w: "full", gap: 4 }, children)
+  }
+
+  function renderReportTable(view: View, component: ReportTableComponent, reportId: string, path: string): UiNode {
+    const key = reportStateKey(reportId, path)
+    const stored = tableSorts.get(key)
+    const sorted = stored && component.columns.some((column) => column.key === stored.key) ? stored : undefined
+    const sortKey = sorted ? sorted.key : undefined
+    const sortDir = sorted ? sorted.dir : undefined
+    // Host `ui.table` keys rows by `rowKey` (default "id"); report rows are free-form, so attach
+    // a synthetic stable key to fresh row copies (never mutating the stored report). Keep the
+    // field out of the visible columns and pick a non-colliding name if a column already uses it.
+    let rowKeyField = "__rowKey"
+    while (component.columns.some((column) => column.key === rowKeyField)) rowKeyField = `${rowKeyField}_`
+    const keyedRows: Array<Record<string, ReportCell>> = component.rows.map((row, index) => ({
+      ...row,
+      [rowKeyField]: String(index),
+    }))
+    const rows = sortKey && sortDir ? sortReportRows(keyedRows, sortKey, sortDir) : keyedRows
+    const columns: UiTableColumn[] = component.columns.map((column) => {
+      const mapped: UiTableColumn = { key: column.key, title: column.label, sortable: true }
+      const align = reportColumnAlign(column.align)
+      if (align) mapped.align = align
+      if (column.mono === true) mapped.mono = true
+      return mapped
+    })
+    const tableProps: UiTableProps = {
+      key: "table",
+      w: "full",
+      columns,
+      rows,
+      rowKey: rowKeyField,
+      compact: component.compact === true,
+      stickyHeader: true,
+      onSort: view.Handler((event) => {
+        const nextKey = typeof event.key === "string" ? event.key : ""
+        if (!nextKey || !component.columns.some((column) => column.key === nextKey)) return
+        let nextDir: "asc" | "desc" = "asc"
+        if (event.dir === "desc" || event.dir === "asc") nextDir = event.dir
+        else if (sortKey === nextKey && sortDir === "asc") nextDir = "desc"
+        setStateValue(tableSorts, key, { key: nextKey, dir: nextDir })
+        bump()
+      }),
+    }
+    if (sortKey) tableProps.sortKey = sortKey
+    if (sortDir) tableProps.sortDir = sortDir
+    return reportSection(key, component.title, [ui.table(tableProps)])
+  }
+
+  function renderReportProgress(component: ReportProgressComponent, reportId: string, path: string): UiNode {
+    const key = reportStateKey(reportId, path)
+    const items = component.items.map((item, index) =>
+      ui.col({ key: `item-${index}`, w: "full", gap: 3 }, [
+        ui.row({ key: "head", w: "full", align: "center", gap: 6 }, [
+          ui.text(item.label, {
+            key: "label",
+            size: 12,
+            color: "text-base",
+            grow: 1,
+            shrink: true,
+            truncate: true,
+            help: item.label,
+          }),
+          ui.text(`${Math.round(item.value * 100)}%`, { key: "pct", size: 11, color: "text-weak" }),
+        ]),
+        ui.progressBar({ key: "bar", w: "full", value: item.value * 100, max: 100, height: 6 }),
+        item.detail ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true }) : null,
+      ]),
+    )
+    return reportSection(key, component.title, [ui.col({ key: "items", w: "full", gap: 8 }, items)])
+  }
+
+  function renderReportCallout(component: ReportCalloutComponent, reportId: string, path: string): UiNode {
+    const key = reportStateKey(reportId, path)
+    const style = calloutStyle(component.tone)
+    const head: (UiNode | null)[] = [ui.icon(style.icon, { key: "icon", size: 14, color: style.color })]
+    if (component.title) {
+      head.push(ui.text(component.title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+    }
+    return ui.box(
+      {
+        key,
+        w: "full",
+        gap: 6,
+        pad: 10,
+        radius: 8,
+        fill: style.fill,
+        border: style.border,
+        borderWidth: 1,
+      },
+      [ui.row({ key: "head", w: "full", align: "center", gap: 6 }, head), ui.markdown({ key: "text", source: component.text, size: "small" })],
+    )
+  }
+
+  function renderReportTabs(
+    view: View,
+    component: ReportTabsComponent,
+    reportId: string,
+    path: string,
+    depth: number,
+  ): UiNode {
+    const key = reportStateKey(reportId, path)
+    const stored = activeTabs.get(key)
+    const activeId =
+      stored && component.tabs.some((tab) => tab.id === stored)
+        ? stored
+        : component.tabs.length > 0
+          ? component.tabs[0].id
+          : ""
+    const active = component.tabs.find((tab) => tab.id === activeId) || component.tabs[0]
+    const children: (UiNode | null)[] = [
+      ui.tabs({
+        key: "tabs",
+        w: "full",
+        items: component.tabs.map((tab) => ({ id: tab.id, label: tab.label })),
+        value: activeId,
+        size: "small",
+        onChange: view.Handler((event) => {
+          const value = typeof event.value === "string" ? event.value : ""
+          if (!value || !component.tabs.some((tab) => tab.id === value)) return
+          setStateValue(activeTabs, key, value)
+          bump()
+        }),
+      }),
+    ]
+    if (active) {
+      const body = renderReportComponents(view, active.components, reportId, `${path}/t${active.id}`, depth)
+      if (body.length > 0) {
+        children.push(ui.col({ key: `tab-${active.id}`, w: "full", gap: 8 }, body))
+      } else {
+        children.push(
+          ui.text("Nothing in this tab.", { key: `tab-empty-${active.id}`, size: 11, color: "text-muted" }),
+        )
+      }
+    }
+    return ui.col({ key, w: "full", gap: 6 }, children)
+  }
+
+  function renderReportDetails(
+    view: View,
+    component: ReportDetailsComponent,
+    reportId: string,
+    path: string,
+    depth: number,
+  ): UiNode | null {
+    if (depth >= REPORT_MAX_DETAILS_DEPTH) return null
+    const key = reportStateKey(reportId, path)
+    const stored = detailsOpen.get(key)
+    const open = typeof stored === "boolean" ? stored : component.open === true
+    const body = renderReportComponents(view, component.components, reportId, `${path}/d`, depth + 1)
+    return ui.collapsible(
+      {
+        key,
+        w: "full",
+        title: component.label,
+        open,
+        size: "small",
+        onToggle: view.Handler((event) => {
+          const next = typeof event.open === "boolean" ? event.open : !open
+          setStateValue(detailsOpen, key, next)
+          bump()
+        }),
+      },
+      body.length > 0 ? [ui.col({ key: "body", w: "full", gap: 8, pt: 4 }, body)] : [],
+    )
+  }
+
+  function renderReportComponent(
+    view: View,
+    component: ReportComponent,
+    reportId: string,
+    path: string,
+    depth: number,
+  ): UiNode | null {
+    switch (component.type) {
+      case "metrics":
+        return renderReportMetrics(component, reportId, path)
+      case "chart":
+        return renderReportChart(component, reportId, path)
+      case "table":
+        return renderReportTable(view, component, reportId, path)
+      case "progress":
+        return renderReportProgress(component, reportId, path)
+      case "callout":
+        return renderReportCallout(component, reportId, path)
+      case "tabs":
+        return renderReportTabs(view, component, reportId, path, depth)
+      case "details":
+        return renderReportDetails(view, component, reportId, path, depth)
+      default:
+        return null
+    }
+  }
+
+  function renderReportComponents(
+    view: View,
+    components: ReportComponent[],
+    reportId: string,
+    basePath: string,
+    depth: number,
+  ): UiNode[] {
+    const nodes: UiNode[] = []
+    for (let index = 0; index < components.length; index += 1) {
+      try {
+        const node = renderReportComponent(view, components[index], reportId, `${basePath}/${index}`, depth)
+        if (node) nodes.push(node)
+      } catch (error) {
+        logReportError("component", error)
+        const type =
+          components[index] && typeof components[index].type === "string" ? components[index].type : "component"
+        nodes.push(
+          ui.text(`Could not render ${type}: ${describeError(error)}`, {
+            key: `${basePath}/${index}/error`,
+            size: 11,
+            color: "status-danger",
+            wrap: true,
+          }),
+        )
+      }
+    }
+    return nodes
+  }
+
+  function buildReportChatCard(
+    view: View,
+    report: ReportDoc,
+    code: string,
+    sessionId: string,
+    id: string,
+  ): UiNode {
+    const preview = report.components.slice(0, CHAT_PREVIEW_COMPONENTS)
+    const remaining = report.components.length - preview.length
+    const body: (UiNode | null)[] = [
+      ui.row({ key: "head", w: "full", align: "center", gap: 8 }, [
+        ui.icon("window-analytics", { key: "icon", size: 16, color: "accent", shrink: false }),
+        ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+          ui.text(report.title, {
+            key: "title",
+            size: 13,
+            weight: "semibold",
+            color: "text-strong",
+            truncate: true,
+            help: report.title,
+          }),
+          report.subtitle
+            ? ui.text(report.subtitle, {
+                key: "subtitle",
+                size: 11,
+                color: "text-weak",
+                truncate: true,
+                help: report.subtitle,
+              })
+            : null,
+        ]),
+        ui.button({
+          key: "open",
+          text: "Open in panel",
+          icon: "window-analytics",
+          variant: "ghost-muted",
+          size: "small",
+          onPress: view.Handler(() => {
+            openReportInPanel(sessionId, code)
+          }),
+        }),
+      ]),
+    ]
+    if (report.summary) body.push(ui.markdown({ key: "summary", source: report.summary, size: "small" }))
+    body.push(ui.col({ key: "components", w: "full", gap: 10 }, renderReportComponents(view, preview, id, "c", 0)))
+    if (remaining > 0) {
+      body.push(
+        ui.row({ key: "more", w: "full", align: "center", gap: 8 }, [
+          ui.text(`+${remaining} more section${remaining === 1 ? "" : "s"}`, {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            grow: 1,
+          }),
+          ui.button({
+            key: "see-full",
+            text: "See full report",
+            icon: "arrow-right",
+            variant: "neutral",
+            size: "small",
+            onPress: view.Handler(() => {
+              openReportInPanel(sessionId, code)
+            }),
+          }),
+        ]),
+      )
+    }
+    return ui.col(
+      {
+        key: `report-card-${id}`,
+        w: "full",
+        gap: 8,
+        pad: 12,
+        radius: 10,
+        fill: "surface-1",
+        border: "border-base",
+        borderWidth: 1,
+      },
+      body,
+    )
+  }
+
+  function renderReportBlock(view: View, props: CodeBlockProps): UiNode | null {
+    try {
+      if (typeof props.code !== "string") return null
+      const report = parseReport(props.code)
+      if (!report) return null
+      const sessionId = typeof props.sessionId === "string" && props.sessionId ? props.sessionId : routeSessionId()
+      const id = reportDocumentId(sessionId, props.code)
+      return buildReportChatCard(view, report, props.code, sessionId, id)
+    } catch (error) {
+      logReportError("block", error)
+      return reportErrorCard(error)
+    }
+  }
+
+  function reportPanelVersion(sessionId: string, width: number): string {
+    const selected = selectedReports.get(sessionId) ?? ""
+    return [
+      "report-panel",
+      String(changed.Version()),
+      String(reportsStore.Version()),
+      sessionId,
+      selected,
+      String(width),
+    ].join("|")
+  }
+
+  function buildReportsPanel(view: View, sessionId: string): UiNode {
+    const all = readStoredReports()
+    const visible = (sessionId ? all.filter((item) => item.sessionId === sessionId) : all)
+      .slice()
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    const header = ui.row({ key: "head", w: "full", align: "center", gap: 8, px: 14, pt: 12, pb: 8 }, [
+      ui.box(
+        {
+          key: "brand",
+          w: 32,
+          h: 32,
+          radius: 16,
+          fill: "bg-weak",
+          border: "border-base",
+          borderWidth: 1,
+          center: true,
+          align: "center",
+          justify: "center",
+          shrink: false,
+        },
+        [ui.icon("window-analytics", { key: "glyph", size: 17, color: "text-strong" })],
+      ),
+      ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+        ui.text("Reports", { key: "title", size: 15, weight: "semibold", color: "text-strong" }),
+        ui.text(`Full reports from your bots${visible.length > 0 ? ` · ${visible.length}` : ""}`, {
+          key: "sub",
+          size: 11,
+          color: "text-weak",
+          truncate: true,
+        }),
+      ]),
+    ])
+    const body: (UiNode | null)[] = []
+    if (visible.length === 0) {
+      body.push(
+        ui.col({ key: "empty", w: "full", grow: 1, align: "center", justify: "center", gap: 6, pad: 24 }, [
+          ui.icon("window-analytics", { key: "icon", size: 22, color: "icon-weaker" }),
+          ui.text("No reports yet.", { key: "title", size: 13, weight: "semibold", color: "text-strong" }),
+          ui.text("When a bot posts an `ovin-report` block in chat, open it here to see the full report.", {
+            key: "text",
+            size: 12,
+            color: "text-weak",
+            wrap: true,
+            textAlign: "center",
+          }),
+        ]),
+      )
+    } else {
+      const selectedId = selectedReports.get(sessionId) ?? ""
+      const selected = visible.find((item) => item.id === selectedId) || visible[0]
+      if (visible.length > 1) {
+        body.push(
+          ui.tabs({
+            key: "picker",
+            w: "full",
+            items: visible.map((item) => ({ id: item.id, label: truncateReportLabel(item.title, 28) })),
+            value: selected.id,
+            size: "small",
+            onChange: view.Handler((event) => {
+              const value = typeof event.value === "string" ? event.value : ""
+              if (!value || !visible.some((item) => item.id === value)) return
+              selectReport(sessionId, value)
+              bump()
+            }),
+          }),
+        )
+      }
+      const report = selected.report
+      const reportHead: (UiNode | null)[] = [
+        ui.text(report.title, { key: "title", size: 17, weight: "semibold", color: "text-strong", wrap: true }),
+      ]
+      if (report.subtitle) {
+        reportHead.push(ui.text(report.subtitle, { key: "subtitle", size: 12, color: "text-weak", wrap: true }))
+      }
+      if (report.summary) {
+        reportHead.push(ui.markdown({ key: "summary", source: report.summary, size: "small" }))
+      }
+      body.push(
+        ui.col({ key: "report", w: "full", gap: 10 }, [
+          ui.col({ key: "report-head", w: "full", gap: 2 }, reportHead),
+          ui.col(
+            { key: "report-components", w: "full", gap: 12 },
+            renderReportComponents(view, report.components, selected.id, "c", 0),
+          ),
+        ]),
+      )
+    }
+    return ui.col({ key: "opencode-bot-reports-panel", w: "full", h: "full", fill: "bg-base", gap: 0 }, [
+      header,
+      ui.col(
+        { key: "body", w: "full", grow: 1, shrink: true, minH: 0, gap: 12, px: 14, pt: 4, pb: 14, scrollY: true },
+        body,
+      ),
+    ])
+  }
+
+  function renderReportsPanel(view: View, props: PanelProps): UiNode | null {
+    try {
+      const sessionId = typeof props.sessionId === "string" ? props.sessionId : ""
+      const width = typeof props.width === "number" ? props.width : 0
+      const memoKey = `opencode-bot.reports.${sessionId || "all"}`
+      return view.Memo(memoKey, reportPanelVersion(sessionId, width), () => buildReportsPanel(view, sessionId))
+    } catch {
+      return null
+    }
   }
 
   // New bot dialog -----------------------------------------------------------------------------
@@ -1473,7 +3582,7 @@ export default plugin.defineWindow((ctx) => {
           key: "input",
           w: "full",
           editor: nameEditor,
-          placeholder: "e.g. Muse",
+          placeholder: "e.g. Ovin",
           disabled: current.submitting,
           invalid: current.nameInvalid,
           onSubmit: view.Handler(() => {
@@ -1481,6 +3590,14 @@ export default plugin.defineWindow((ctx) => {
           }),
         }),
       ]),
+    )
+    fields.push(
+      buildBotIconPicker(view, current.iconPick, current.submitting, (value) => {
+        if (form.submitting) return
+        form.iconPick = value
+        if (form.error) form.error = ""
+        bump()
+      }),
     )
     const modelNodes: (UiNode | null)[] = [
       ui.text("Model (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
@@ -1596,6 +3713,7 @@ export default plugin.defineWindow((ctx) => {
       String(nameEditor.Version()),
       String(modelEditor.Version()),
       String(systemEditor.Version()),
+      form.iconPick,
       form.modelPick,
       form.modelsFor,
       form.modelsLoading ? "1" : "0",
@@ -1605,6 +3723,260 @@ export default plugin.defineWindow((ctx) => {
       serverSignature(servers),
     ].join("|")
     return view.Memo("opencode-bot.new", version, () => buildNewBotDialog(view, ready))
+  }
+
+  // Edit bot dialog ----------------------------------------------------------------------------
+
+  function buildEditBotDialog(view: View, servers: ServerView[]): UiNode {
+    const current = edit
+    const server = servers.find((item) => item.key === current.server)
+    const serverName = server ? server.name : "Unknown server"
+    const modelText = editorText(editModelEditor)
+    const colorText = editorText(editColorEditor).trim()
+    const colorValid = colorText.length > 0 && BOT_COLOR_RE.test(colorText)
+    const canSubmit = current.botId.length > 0 && server !== undefined && !current.submitting
+
+    const fields: (UiNode | null)[] = []
+    if (!server) {
+      fields.push(
+        ui.text("The server for this bot is no longer available. Close this dialog and try again.", {
+          key: "no-server",
+          size: 12,
+          color: "status-danger",
+          wrap: true,
+        }),
+      )
+    }
+    fields.push(
+      ui.col({ key: "field-server", w: "full", gap: 4 }, [
+        ui.text("Server", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.row({ key: "server-row", w: "full", align: "center", gap: 6, wrap: true }, [
+          server
+            ? ui.badge({
+                key: "server",
+                text: serverName,
+                variant: "subtle",
+                icon: server.isLocal ? "monitor" : "server",
+              })
+            : ui.text(serverName, { key: "server", size: 12, color: "text-weak" }),
+          server && server.label ? ui.badge({ key: "server-label", text: server.label, variant: "neutral" }) : null,
+          ui.text("The bot's server cannot be changed.", { key: "hint", size: 11, color: "text-muted" }),
+        ]),
+      ]),
+    )
+    fields.push(
+      ui.col({ key: "field-name", w: "full", gap: 4 }, [
+        ui.text("Name", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.field({
+          key: "input",
+          w: "full",
+          editor: editNameEditor,
+          placeholder: "e.g. Ovin",
+          disabled: current.submitting,
+          invalid: current.nameInvalid,
+          onSubmit: view.Handler(() => {
+            void submitEditBot()
+          }),
+        }),
+      ]),
+    )
+    fields.push(
+      buildBotIconPicker(view, current.iconPick, current.submitting, (value) => {
+        if (edit.submitting) return
+        edit.iconPick = value
+        if (edit.error) edit.error = ""
+        bump()
+      }),
+    )
+    fields.push(
+      ui.col({ key: "field-color", w: "full", gap: 4 }, [
+        ui.text("Color (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.row({ key: "color-row", w: "full", align: "center", gap: 6 }, [
+          ui.box({
+            key: "preview",
+            w: 26,
+            h: 26,
+            radius: 6,
+            fill: colorValid ? (colorText as HexColor) : "bg-weak",
+            border: current.colorInvalid ? "status-danger" : "border-base",
+            borderWidth: 1,
+            shrink: false,
+            help: colorValid ? colorText : "Automatic color",
+          }),
+          ui.field({
+            key: "input",
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            editor: editColorEditor,
+            placeholder: "#7c9cff",
+            mono: true,
+            disabled: current.submitting,
+            invalid: current.colorInvalid,
+            clearable: colorText.length > 0,
+            onSubmit: view.Handler(() => {
+              void submitEditBot()
+            }),
+          }),
+        ]),
+        current.colorInvalid
+          ? ui.text("Enter a hex color like #7c9cff, or leave it blank.", {
+              key: "color-error",
+              size: 11,
+              color: "status-danger",
+              wrap: true,
+            })
+          : ui.text("Leave blank for automatic color.", { key: "hint", size: 11, color: "text-muted" }),
+        ui.row(
+          { key: "swatches", w: "full", align: "center", gap: 4, wrap: true },
+          BOT_COLOR_SWATCHES.map((swatch) =>
+            ui.box({
+              key: `sw-${swatch}`,
+              w: 18,
+              h: 18,
+              radius: 9,
+              fill: swatch as HexColor,
+              border: colorText.toLowerCase() === swatch ? "text-strong" : "border-base",
+              borderWidth: colorText.toLowerCase() === swatch ? 2 : 1,
+              cursor: "pointer",
+              focusable: true,
+              role: "button",
+              label: `Use color ${swatch}`,
+              help: swatch,
+              onPress: view.Handler(() => setEditColor(swatch)),
+            }),
+          ),
+        ),
+      ]),
+    )
+    const modelNodes: (UiNode | null)[] = [
+      ui.text("Model (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+      ui.field({
+        key: "input",
+        w: "full",
+        editor: editModelEditor,
+        placeholder: "provider/model (blank uses the default model)",
+        mono: true,
+        disabled: current.submitting,
+        clearable: modelText.length > 0,
+        onSubmit: view.Handler(() => {
+          void submitEditBot()
+        }),
+      }),
+    ]
+    if (current.modelsLoading) {
+      modelNodes.push(
+        ui.row({ key: "models-loading", align: "center", gap: 5 }, [
+          ui.loader({ key: "loader", size: 11 }),
+          ui.text("Loading models from server…", { key: "text", size: 11, color: "text-muted" }),
+        ]),
+      )
+    } else if (current.models.length > 0) {
+      modelNodes.push(
+        ui.select({
+          key: "select",
+          w: "full",
+          label: "Pick a model",
+          value: current.modelPick || undefined,
+          placeholder: "Pick a model from this server",
+          options: current.models,
+          disabled: current.submitting,
+          onChange: view.Handler((event) => {
+            if (edit.submitting) return
+            const value = typeof event.value === "string" ? event.value : ""
+            edit.modelPick = value
+            if (value) {
+              try {
+                editModelEditor.SetText(value)
+              } catch {}
+            }
+            changed.Fire()
+          }),
+        }),
+      )
+    } else if (current.modelsError) {
+      modelNodes.push(ui.text(current.modelsError, { key: "models-error", size: 11, color: "text-muted", wrap: true }))
+    }
+    modelNodes.push(
+      ui.text("Leave blank to clear the model and use the default.", { key: "hint", size: 11, color: "text-muted" }),
+    )
+    fields.push(ui.col({ key: "field-model", w: "full", gap: 4 }, modelNodes))
+    fields.push(
+      ui.col({ key: "field-system", w: "full", gap: 4 }, [
+        ui.text("Persona / system prompt (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.field({
+          key: "input",
+          w: "full",
+          editor: editSystemEditor,
+          placeholder: "Describe how this bot should behave",
+          multiline: true,
+          minH: 76,
+          disabled: current.submitting,
+        }),
+      ]),
+    )
+    if (current.error) {
+      fields.push(ui.text(current.error, { key: "error", size: 12, color: "status-danger", wrap: true, role: "alert" }))
+    }
+
+    return ui.col({ key: "opencode-bot-edit-dialog", w: "full", gap: 0, fill: "bg-base" }, [
+      ui.dialogHeader({
+        key: "header",
+        title: "Edit bot",
+        description: `Editing ${current.botName || "this bot"} on ${serverName}.`,
+      }),
+      ui.col({ key: "form", w: "full", gap: 12, px: 16, pt: 4, pb: 8 }, fields),
+      ui.row({ key: "footer", w: "full", px: 16, py: 12, justify: "end", align: "center", gap: 8 }, [
+        ui.button({
+          key: "cancel",
+          text: "Cancel",
+          variant: "neutral",
+          disabled: current.submitting,
+          onPress: view.Handler(() => closeEditBotDialog()),
+        }),
+        ui.button({
+          key: "save",
+          text: "Save changes",
+          icon: "circle-check",
+          variant: "primary",
+          loading: current.submitting,
+          disabled: !canSubmit,
+          onPress: view.Handler(() => {
+            void submitEditBot()
+          }),
+        }),
+      ]),
+    ])
+  }
+
+  function renderEditBotDialog(view: View): UiNode | null {
+    const servers = snapshotServers()
+    const version = [
+      "edit-bot",
+      String(changed.Version()),
+      String(edit.attempt),
+      edit.server,
+      edit.botId,
+      edit.botName,
+      String(edit.submitting ? 1 : 0),
+      String(edit.submitAttempt),
+      edit.error,
+      edit.nameInvalid ? "1" : "0",
+      edit.colorInvalid ? "1" : "0",
+      String(editNameEditor.Version()),
+      String(editModelEditor.Version()),
+      String(editSystemEditor.Version()),
+      String(editColorEditor.Version()),
+      edit.iconPick,
+      edit.modelPick,
+      edit.modelsFor,
+      edit.modelsLoading ? "1" : "0",
+      edit.modelsError,
+      String(edit.modelsAttempt),
+      edit.models.map((option) => option.value).join(","),
+      serverSignature(servers),
+    ].join("|")
+    return view.Memo("opencode-bot.edit", version, () => buildEditBotDialog(view, servers))
   }
 
   // Cleanup ------------------------------------------------------------------------------------
@@ -1651,8 +4023,45 @@ export default plugin.defineWindow((ctx) => {
       bump()
     }),
   )
+  track(
+    editNameEditor.Changed.Connect(() => {
+      if (edit.nameInvalid && editorText(editNameEditor).trim().length > 0) edit.nameInvalid = false
+      if (edit.error) edit.error = ""
+      bump()
+    }),
+  )
+  track(
+    editModelEditor.Changed.Connect(() => {
+      const text = editorText(editModelEditor).trim()
+      if (edit.modelPick && text !== edit.modelPick) edit.modelPick = ""
+      if (edit.error) edit.error = ""
+      bump()
+    }),
+  )
+  track(
+    editSystemEditor.Changed.Connect(() => {
+      if (edit.error) edit.error = ""
+      bump()
+    }),
+  )
+  track(
+    editColorEditor.Changed.Connect(() => {
+      const text = editorText(editColorEditor).trim()
+      if (edit.colorInvalid && (text.length === 0 || BOT_COLOR_RE.test(text))) edit.colorInvalid = false
+      if (edit.error) edit.error = ""
+      bump()
+    }),
+  )
+  track(
+    searchEditor.Changed.Connect(() => {
+      bump()
+    }),
+  )
 
   track(Servers.Changed.Connect(() => onServersChanged()))
+  try {
+    track(reportsStore.Changed.Connect(() => bump()))
+  } catch {}
   track(
     Server.Connected.Connect((connected) => {
       if (connected) refreshReadyServers()
@@ -1692,12 +4101,53 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => renderHome(view, props),
   })
 
+  ctx.AddPanel({
+    id: PANEL_BOTS,
+    title: "Bots",
+    description: "Your bots across every connected server",
+    icon: "mascot",
+    width: 520,
+    render: (view, props) => renderBotsPanel(view, props),
+  })
+
+  ctx.AddPanel({
+    id: PANEL_REPORTS,
+    title: "Reports",
+    description: "Full reports from your bots",
+    icon: "window-analytics",
+    width: 560,
+    render: (view, props) => renderReportsPanel(view, props),
+  })
+
+  ctx.AddCodeBlock({
+    id: "ovin-report",
+    languages: ["ovin-report"],
+    render: (view, props) => renderReportBlock(view, props),
+  })
+
+  ctx.AddCodeBlockAction({
+    id: "open-report",
+    languages: ["ovin-report"],
+    icon: "window-analytics",
+    title: "Open report in panel",
+    order: 1,
+    run: (props) => {
+      try {
+        const report = parseReport(props.code)
+        if (!report) return
+        const sid = typeof props.sessionId === "string" && props.sessionId ? props.sessionId : routeSessionId()
+        storeReport(sid, props.code, report)
+        openReportsPanel()
+      } catch {}
+    },
+  })
+
   ctx.AddTitlebarItem({
     id: "opencode-bot.open",
     alwaysInTitlebar: true,
-    show: () => ({ label: "Bots", title: "Bots", icon: "brain" }),
+    show: () => ({ label: "Bots", title: "Bots", icon: "mascot" }),
     run: () => {
-      openDashboard()
+      openBotsInterface()
     },
   })
 
@@ -1708,7 +4158,18 @@ export default plugin.defineWindow((ctx) => {
     group: "Bots",
     slash: { name: "bots" },
     run: () => {
-      openDashboard()
+      openBotsInterface()
+    },
+  })
+
+  ctx.AddCommand({
+    id: "reports",
+    title: "Bots: Open reports",
+    description: "View full reports from your bots",
+    group: "Bots",
+    requiresSession: true,
+    run: () => {
+      openReportsPanel()
     },
   })
 
@@ -1728,6 +4189,18 @@ export default plugin.defineWindow((ctx) => {
     render: (view) => renderNewBotDialog(view),
     onDismiss: () => {
       resetNewBotForm()
+      bump()
+    },
+  })
+
+  ctx.AddDialog({
+    id: DIALOG_EDIT_BOT,
+    title: "Edit bot",
+    size: "normal",
+    layer: "standard",
+    render: (view) => renderEditBotDialog(view),
+    onDismiss: () => {
+      resetEditBotForm()
       bump()
     },
   })

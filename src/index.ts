@@ -4,7 +4,8 @@
  * Wires the bot engine to OpenCode:
  * - registers the generic `bot` agent (identity/persona/memory arrive per bot
  *   through session instruction entries)
- * - registers the `bot_task`, `bot_tasks`, `bot_remember` and `bot_recall` tools
+ * - registers the `bot_task`, `bot_ask`, `bot_tasks`, `bot_remember` and
+ *   `bot_recall` tools
  * - registers the `/bot` command (commands.ts)
  * - registers the `bot` RPC contract (rpc.ts) used by the TUI, the Desktop GUI
  *   and any external client
@@ -25,9 +26,9 @@ import { parseOptions } from "./bot/options.ts";
 import { BOT_AGENT_ID, buildBotSystemPrompt } from "./bot/prompt.ts";
 import { createRuntime } from "./bot/runtime.ts";
 import { BotStore } from "./bot/store.ts";
-import { formatMemoryDetail, formatMemoryList, formatTaskDetail, formatTaskList } from "./bot/text.ts";
-import { MEMORY_KINDS, isTaskStatus } from "./bot/types.ts";
-import type { BotRecord, MemoryScope, TaskStatus } from "./bot/types.ts";
+import { formatMemoryDetail, formatMemoryList, formatTaskDetail, formatTaskList, truncate } from "./bot/text.ts";
+import { MEMORY_KINDS, isTaskStatus, isTerminalStatus } from "./bot/types.ts";
+import type { BotRecord, BotTask, MemoryScope, TaskStatus } from "./bot/types.ts";
 import { BotRpc } from "./rpc.ts";
 
 type RegistrationLike = { dispose?: () => Promise<void> | void };
@@ -50,6 +51,43 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   if (typeof error === "string" && error.length > 0) return error;
   return "Unexpected error";
+}
+
+const DEFAULT_ASK_TIMEOUT_MS = 180_000;
+const MIN_ASK_TIMEOUT_MS = 1_000;
+const ASK_REPLY_MAX_LENGTH = 20_000;
+
+/**
+ * Effective wait limit: default `min(180s, max(1s, timeoutMs))`; explicit
+ * `timeoutMs` clamped to `[1s, max(1s, timeoutMs)]` (so tiny option values
+ * still give a usable 1s floor).
+ */
+function resolveAskTimeoutMs(raw: unknown, optionTimeoutMs: number): number {
+  const cap =
+    typeof optionTimeoutMs === "number" && Number.isFinite(optionTimeoutMs) && optionTimeoutMs > 0
+      ? Math.max(MIN_ASK_TIMEOUT_MS, Math.floor(optionTimeoutMs))
+      : DEFAULT_ASK_TIMEOUT_MS;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.min(cap, Math.max(MIN_ASK_TIMEOUT_MS, Math.floor(raw)));
+  }
+  return Math.min(cap, DEFAULT_ASK_TIMEOUT_MS);
+}
+
+function formatAskOutcome(targetName: string, task: BotTask): string {
+  if (task.status === "done") {
+    const reply =
+      task.result !== undefined && task.result.length > 0 ? task.result : "Task completed.";
+    return `Reply from ${targetName} (${task.id}):\n${truncate(reply, ASK_REPLY_MAX_LENGTH)}`;
+  }
+  if (task.status === "failed") {
+    const error =
+      task.error !== undefined && task.error.length > 0 ? task.error : "Unknown error.";
+    return `Error: ${targetName}'s task ${task.id} failed: ${error}`;
+  }
+  if (task.status === "cancelled") {
+    return `Task ${task.id} for ${targetName} was cancelled before it could reply.`;
+  }
+  return `Task ${task.id} for ${targetName} is still ${task.status}; it keeps running in the background. Check it with bot_tasks action=get id=${task.id}; its result will be posted to this chat when it finishes.`;
 }
 
 /**
@@ -120,7 +158,7 @@ export default Plugin.define({
 
     const agentRegistration = await ctx.agent.transform((editor) => {
       editor.update(BOT_AGENT_ID, (agent) => {
-        agent.name = "Bot" as typeof agent.name;
+        agent.name = "Ovin" as typeof agent.name;
         agent.description = "Autonomous personal assistant that runs queued bot tasks in the background.";
         agent.mode = "all";
         agent.system = buildBotSystemPrompt();
@@ -135,7 +173,7 @@ export default Plugin.define({
       editor.add({
         name: "bot_task",
         description:
-          "Queue a task for a bot to run in the background. Defaults to the bot that owns the current chat session, otherwise the active bot. Returns immediately with the task id; the result lands in the bot's persistent chat session.",
+          "Queue a task for a bot to run in the background. Defaults to the bot that owns the current chat session, otherwise the active bot. Returns immediately with the task id; the result lands in the bot's persistent chat session. Called from a bot's own chat, this is a bot-to-bot hand-off: it records fromBotId/parentTaskId lineage and is rejected for self-delegation, cycles or chains deeper than 4.",
         input: {
           type: "object",
           properties: {
@@ -153,12 +191,23 @@ export default Plugin.define({
           const goal = argString(args, "goal");
           if (!goal) return { content: "Error: Task goal cannot be empty." };
           try {
-            const bot = await resolveBotFor(engine, argString(args, "bot"), String(context.sessionID));
+            const sessionID = String(context.sessionID);
+            const bot = await resolveBotFor(engine, argString(args, "bot"), sessionID);
             const submit: SubmitTaskInput = {
               bot: bot.id,
               goal,
-              originSessionID: String(context.sessionID),
+              originSessionID: sessionID,
             };
+            const caller = await engine.findBotBySession(sessionID);
+            if (caller) {
+              const delegation = await engine.validateDelegation({
+                caller: { id: caller.id, name: caller.name },
+                callerSessionID: sessionID,
+                target: { id: bot.id, name: bot.name },
+              });
+              submit.fromBotId = caller.id;
+              if (delegation.parentTaskId) submit.parentTaskId = delegation.parentTaskId;
+            }
             const title = argString(args, "title");
             const model = argString(args, "model");
             const every = argString(args, "every");
@@ -171,6 +220,67 @@ export default Plugin.define({
               content += `\nRuns every ${formatDuration(task.routine.everyMs)}; next run ${new Date(task.routine.nextRunAt).toISOString()}.`;
             }
             return { content };
+          } catch (error) {
+            return { content: `Error: ${errorMessage(error)}` };
+          }
+        },
+      });
+
+      editor.add({
+        name: "bot_ask",
+        description:
+          "Ask another bot (a specialist from your bot.team directory) a question or give it a task and wait for its reply. The target bot runs concurrently in its own persistent chat and its reply is returned to you; a successful reply also posts the target's result summary as a synthetic message to this chat. If the wait times out you get the task id and the task keeps running (its result is posted to this chat when done). Default wait limit is min(180s, max(1s, timeoutMs)); explicit timeoutMs is clamped to [1s, max(1s, timeoutMs)]. Use bot_task for background hand-offs without waiting.",
+        input: {
+          type: "object",
+          properties: {
+            bot: { type: "string", description: "Target bot id or name (required). Pick teammates from your bot.team directory." },
+            message: { type: "string", description: "Full question or task for the other bot, including all context it needs." },
+            title: { type: "string", description: "Optional short title for the delegation task." },
+            timeoutMs: { type: "integer", minimum: 1000, description: "Optional wait limit in milliseconds (default min(180000, max(1000, timeoutMs)); clamped to [1000, max(1000, timeoutMs)])." },
+          },
+          required: ["bot", "message"],
+          additionalProperties: false,
+        },
+        execute: async (input, context) => {
+          const args = argRecord(input);
+          const botRef = argString(args, "bot");
+          const message = argString(args, "message");
+          if (!botRef) return { content: "Error: bot is required." };
+          if (!message) return { content: "Error: message cannot be empty." };
+          try {
+            const target = await engine.resolveBot(botRef);
+            const callerSessionID = String(context.sessionID);
+            const caller = await engine.findBotBySession(callerSessionID);
+            const delegation = await engine.validateDelegation({
+              caller: caller ? { id: caller.id, name: caller.name } : null,
+              callerSessionID,
+              target: { id: target.id, name: target.name },
+            });
+            const waitMs = resolveAskTimeoutMs(args.timeoutMs, options.timeoutMs);
+            const goal = caller
+              ? `Delegated by bot ${caller.name} (${caller.id}):\n\n${message}\n\nThis is a delegated request from ${caller.name}; your reply is returned directly to that bot.`
+              : message;
+            const submit: SubmitTaskInput = {
+              bot: target.id,
+              goal,
+              originSessionID: callerSessionID,
+            };
+            const title = argString(args, "title");
+            if (title) submit.title = title;
+            if (caller) {
+              submit.fromBotId = caller.id;
+              if (delegation.parentTaskId) submit.parentTaskId = delegation.parentTaskId;
+            }
+            const task = await engine.submitTask(submit);
+            const finished = await engine.waitForTask(task.id, waitMs);
+            if (finished) return { content: formatAskOutcome(target.name, finished) };
+            const latest = await engine.getTask(task.id);
+            if (latest && isTerminalStatus(latest.status)) {
+              return { content: formatAskOutcome(target.name, latest) };
+            }
+            return {
+              content: formatAskOutcome(target.name, latest ?? task),
+            };
           } catch (error) {
             return { content: `Error: ${errorMessage(error)}` };
           }
@@ -451,6 +561,7 @@ export default Plugin.define({
         if (typeof args.model === "string") create.model = args.model;
         if (typeof args.system === "string") create.system = args.system;
         if (typeof args.color === "string") create.color = args.color;
+        if (typeof args.icon === "string") create.icon = args.icon;
         return { bot: await engine.createBot(create) };
       },
 
@@ -470,6 +581,10 @@ export default Plugin.define({
         if ("color" in args) {
           if (args.color === null) update.color = null;
           else if (typeof args.color === "string") update.color = args.color;
+        }
+        if ("icon" in args) {
+          if (args.icon === null) update.icon = null;
+          else if (typeof args.icon === "string") update.icon = args.icon;
         }
         return { bot: await engine.updateBot(update) };
       },
