@@ -12,6 +12,14 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
 > via `/bot`, six tools, RPC, the TUI and an OpenCode Desktop dashboard.
 > Runs use OpenCode's own providers and permissions — no separate API keys.
 
+## Contents
+
+**Start here:** [What is this?](#what-is-this) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Desktop GUI](#desktop-gui) · [CLI/TUI local vault](#clitui-local-vault) · [Troubleshooting](#troubleshooting)
+
+**Reference:** [Features](#features) · [Command reference](#command-reference-bot) · [Tools](#tools) · [TUI commands](#tui-commands) · [Plugin options](#plugin-options) · [RPC API](#rpc-api) · [Persistent chat](#persistent-chat-instructions-and-compaction) · [Persistent memory](#persistent-memory) · [Multi-server](#multi-server-and-multi-location) · [Models and OpenCode Go](#models-and-opencode-go) · [Architecture](#architecture) · [Limitations and roadmap](#limitations-and-roadmap) · [Development](#development)
+
+**Guides and docs:** [Vault](docs/vault.md) · [UI components](docs/ui-components.md) · [Rune UI](docs/rune-ui.md) · [Reports](docs/reports.md) · [Research](docs/research.md) · [Example config](examples/opencode.jsonc) · [License](LICENSE)
+
 ## What is this?
 
 `opencode-bot` turns OpenCode into personal assistants you can talk to and delegate to:
@@ -101,8 +109,9 @@ Dated comparison from the Dec 2026 snapshot in [`docs/research.md`](docs/researc
 
 ## Install
 
-Put the plugin directory next to (or anywhere reachable from) your `opencode.jsonc` and list it in the
-`plugins` array using the object form so you can pass options:
+Clone or copy this repository to a local directory, put the plugin directory next to (or anywhere
+reachable from) your `opencode.jsonc` and list it in the `plugins` array using the object form so you
+can pass options:
 
 ```jsonc
 {
@@ -172,7 +181,7 @@ box CI health · main
   kv Pass rate: {done} 96% · +4 pts
   kv Flaky tests: {risk} 2 · test/engine.test.ts
   rule
-  item {done} Unit suite · 234 passed
+  item {done} Unit suite · 254 passed
   item {working} Release notes · draft
   chips main, 7 runs, 96% pass
 ```

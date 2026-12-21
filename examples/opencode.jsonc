@@ -3,7 +3,8 @@
 
   // opencode-bot loads from its directory. "./opencode-bot" is relative to
   // this config file; an absolute path such as "/home/you/opencode-bot" works
-  // too. When published to npm, use its name ("opencode-bot").
+  // too. This package is not yet published to npm; once it is, replace the
+  // path with the published package name.
   "plugins": [
     {
       "package": "./opencode-bot",

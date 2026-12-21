@@ -43,7 +43,7 @@ box CI health · main
   kv Flaky tests: {risk} 2 · test/engine.test.ts
   kv Avg duration: {working} 4m 12s · down from 5m 30s
   rule
-  item {done} Unit suite · 214 passed
+  item {done} Unit suite · 254 passed
   item {working} Release notes · draft
   item {proposal} Review · 2 approvals pending
   chips next: release, docs, follow-up
@@ -130,7 +130,7 @@ box CI health · main
   kv Flaky tests: {risk} 2 · test/engine.test.ts
   kv Avg duration: {working} 4m 12s · down from 5m 30s
   rule
-  item {done} Unit suite · 214 passed
+  item {done} Unit suite · 254 passed
   item {working} Release notes · draft
   item {proposal} Review · 2 approvals pending
   chips next: release, docs, follow-up
@@ -223,8 +223,8 @@ suggestions when invalid):
 opencode --check-ui /tmp/outline.ui
 ```
 
-(`opencode-desktop --check-ui` works too; in this workspace the installed
-Desktop binary is `/home/cisco/.local/opt/opencode-desktop/2.6.4/usr/bin/opencode`.)
+(`opencode-desktop --check-ui` works too when the Desktop binary is installed
+as `opencode-desktop`.)
 
 Pipe a fenced reply on stdin:
 

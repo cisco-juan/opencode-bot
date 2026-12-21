@@ -391,7 +391,8 @@ Implemented in `gui/init.ts` on the Desktop plugin contract 1.22:
 - **No external dependencies**: the protocol is plain JSON; parsing, sorting
   and validation use only built-in JS features.
 - **Verification**: `gui/init.ts` is typechecked against Desktop 2.6.6 GUI
-  types; live Desktop rendering is not exercised in this environment.
+  types and smoke-tested against a mocked host; live Desktop rendering requires
+  a real OpenCode Desktop 2.6.x+ install.
 
 ## Examples
 
@@ -499,7 +500,7 @@ Implemented in `gui/init.ts` on the Desktop plugin contract 1.22:
               "title": "Coverage by area",
               "items": [
                 { "label": "src/bot", "value": 0.88, "detail": "88%" },
-                { "label": "src/gui", "value": 0.64, "detail": "64%" }
+                { "label": "gui", "value": 0.64, "detail": "64%" }
               ]
             }
           ]

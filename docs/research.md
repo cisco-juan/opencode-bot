@@ -9,7 +9,7 @@
 Date: 2026-12-20. Scope: consumer/prosumer personal AI agents ("a bot that lives with you and does things"),
 compared with existing OpenCode scheduling plugins and OpenCode-native building blocks.
 Evidence: vendor docs, press coverage and GitHub READMEs retrieved by web search/fetch (browser was
-disconnected this session; DuckDuckGo HTML returned a captcha). Facts marked **[?]** are uncertain or
+unavailable; DuckDuckGo HTML returned a captcha). Facts marked **[?]** are uncertain or
 unverified from primary sources.
 
 ---
@@ -38,7 +38,7 @@ unverified from primary sources.
   agent at system level, prompts for approval shown directly to the user (not routed through the model) to
   resist prompt injection. Tiers: free / $20 / $100 per month. Press reported internal concerns about it
   stalling and about sensitive-data exposure — trust is the central risk. Now 10M+ users (Meta, Oct 21).
-- **OpenBot (CopilotKit)** — Closest published vocabulary to what we would build: a Bot = Conversations,
+- **OpenBot (CopilotKit)** — Closest published vocabulary to the planned plugin: a Bot = Conversations,
   Routines, Memory, Skills, Apps, Computer, Approvals, Activity. Personal Edition is single-user, no
   sign-in, one shared computer; Bot Panel UI and a "Teach a Bot" recording flow. MIT app, but CopilotKit
   Intelligence is separately licensed; PolyForm-style noncommercial terms on older pages **[?]** (licence
@@ -119,7 +119,7 @@ unverified from primary sources.
 
 ---
 
-## 4. Gaps and positioning for our plugin
+## 4. Gaps and positioning for opencode-bot
 
 **What none of them do**
 

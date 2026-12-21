@@ -160,7 +160,7 @@ fact(s). Use as the header of a summary or as the opener of a composite dashboar
 box Release summary · 20 Dec
   title v0.3.0 ready to ship
   text Native `ui` cards now ship with a compact responsive component kit.
-  chips main, 214 tests, verified
+  chips main, 254 tests, verified
   rule
   kv Status: {done} ready
   kv Report: {accent} docs/ui-components.md
@@ -343,14 +343,14 @@ box Insight · cache
 ### 9. TimelineCard / ChecklistCard
 
 **When:** ordered stages (timeline) or done/todo items (checklist). One `item` per step, in order,
-with a tone showing state; keep the label short (`1 Build`) and detail short (`214 tests passed`).
+with a tone showing state; keep the label short (`1 Build`) and detail short (`254 tests passed`).
 
 **Responsive:** identical to StatusList `item` rows: mark on the left, label/detail wrap, detail
 drops under the label when narrow. `chips` wrap; no ASCII pipes or padded number columns.
 
 ```ui
 box Release timeline · v0.3.0
-  item {done} 1 Build · 214 tests passed
+  item {done} 1 Build · 254 tests passed
   item {done} 2 Stage · deployed 09:20 UTC
   item {working} 3 Canary · 2 of 3 nodes
   item {proposal} 4 Promote · waits on canary
@@ -359,7 +359,7 @@ box Release timeline · v0.3.0
 
 ```ui
 box Launch checklist
-  item {done} Tests · 214 passed
+  item {done} Tests · 254 passed
   item {done} Docs · rune-ui, components
   item {working} Canary · 2 of 3 nodes
   item {proposal} Announce · after promote
@@ -403,12 +403,12 @@ rejected.
 ```ui
 box Release dashboard · main
   title v0.3.0 ready to ship
-  text 214 tests pass; two flaky tests and one slow route need attention.
+  text 254 tests pass; two flaky tests and one slow route need attention.
   chips main, 7-day window, verified
   rule
   row
     box Tests
-      kv Unit: {done} 214 passed · +4
+      kv Unit: {done} 254 passed · +4
       kv Flaky: {risk} 2 · engine suite
     box Latency
       kv P95: {working} 208 ms · target 250
@@ -421,7 +421,7 @@ box Release dashboard · main
       text Users ██░░░░░░░░ 96
       kv Target: {proposal} 250 ms · 2 of 3 pass
     box Checklist
-      item {done} Tests · 214 passed
+      item {done} Tests · 254 passed
       item {working} Canary · 2 of 3 nodes
       item {proposal} Promote · waits on canary
       chips canary, rollback, on-call
@@ -485,9 +485,8 @@ opencode --check-ui /tmp/card.ui
 opencode --check-ui - < reply.md
 ```
 
-In this workspace the Desktop binary is
-`/home/cisco/.local/opt/opencode-desktop/2.6.4/usr/bin/opencode` (also `opencode-desktop --check-ui`
-where installed). The full built-in part reference is printed by `opencode --ui-skill`.
+Run `opencode --check-ui` (or `opencode-desktop --check-ui` where the Desktop binary is installed
+as `opencode-desktop`). The full built-in part reference is printed by `opencode --ui-skill`.
 
 Validate every component template in this file by extracting each `ui` block raw (no dedent) to a
 file and running `--check-ui` on it; bots receive the compact version in `src/bot/prompt.ts`, so
