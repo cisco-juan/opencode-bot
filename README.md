@@ -33,11 +33,14 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
   in Home/dialog with **Open chat** / **Edit** / **Delete**, and **New bot** / **Edit bot** dialogs;
   shows, searches, creates, edits, deletes and opens bots across every server OpenCode Desktop
   connects to.
-- **Charts and reports in chat** — bots can emit fenced `ovin-report` JSON blocks that OpenCode
-  Desktop renders as interactive cards (metrics, charts, sortable tables,
-  progress bars, callouts, tabs, collapsible details), with **Open in panel** / **See full report**
-  opening a dedicated **Reports** panel for the full report; other clients fall back to the readable
-  JSON fence.
+- **Charts and reports in chat** — bots emit native fenced `ui` outlines for in-chat
+  charts, KPI/status cards and table-like summaries, rendered natively by OpenCode Desktop
+  with no plugin registration (Unicode block bars, tone words, controls); full
+  `ovin-report` JSON reports remain for the Desktop **Reports** panel, since current
+  Desktop stable does not invoke custom `AddCodeBlock` renderers inline (upstream fix
+  PR #74193 not yet released). Responsive card components are in
+  [`docs/ui-components.md`](docs/ui-components.md); raw grammar in
+  [`docs/rune-ui.md`](docs/rune-ui.md), reports in [`docs/reports.md`](docs/reports.md).
 
 Stay in control with `/bot bots`, `/bot use`, `/bot cancel`, `/bot pause` / `resume` and the `/bot memory ...`
 commands; runs follow OpenCode's permission settings. Your coding agent can delegate via `bot_task`,
@@ -70,7 +73,7 @@ Dated comparison from the Dec 2026 snapshot in [`docs/research.md`](docs/researc
 - **Models per bot and per task** — task override → bot model → chat session model → OpenCode default; `task.model` applies to the chat for one run and is restored afterwards.
 - **Notifications** — push via `ctx.experimental.push` where available (OpenCode 2.5+), gated by `notify`; skipped cleanly on older runtimes.
 - **Best-effort leader lease** — one plugin instance per server runs tasks and promotes routines (a read-check-write lease over KV); other locations serve fresh reads and persist mutations.
-- **Surfaces** — `/bot` command, five tools (`bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`, `bot_recall`), typed RPC (`bot`, 20 methods), three TUI commands, the Desktop Bots dashboard, interactive `ovin-report` chat cards and the Desktop Reports panel (**Bots: Open reports**).
+- **Surfaces** — `/bot` command, five tools (`bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`, `bot_recall`), typed RPC (`bot`, 20 methods), three TUI commands, the Desktop Bots dashboard, native `ui` chat outlines, the `ovin-report` Reports panel (**Bots: Open reports**) and its hover code-block action.
 
 ## Requirements
 
@@ -119,25 +122,52 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
 The package includes an OpenCode Desktop GUI half (`gui/`, plugin id `opencode-bot`, name **Bots**, GUI manifest version `0.2.0`, contract `1.22`, capability `["server-rpc"]`). It requires **Desktop 2.6.x+** and prompts to enable before use.
 
 - **Surfaces** — `sidebar.section` compact horizontal rail of the main bots (active, busy and pending first, up to four across ready servers) with a small count badge and busy dot in the **Bots** header, model/context tile tooltips, and a **See more** button opening the dedicated **Bots** panel in sessions (dashboard dialog fallback outside sessions); `home.main` Bots dashboard above the Home session list; titlebar pill **Bots** (`alwaysInTitlebar`) and command palette **Bots: Open dashboard** / `/bots` slash command using the same panel-with-dialog-fallback opening.
-- **Icons and avatars** — ships a `currentColor` blob mascot brand mark (`gui/icons/mascot.svg`) used in the sidebar header, Home dashboard, Bots panel brand badge and tab, and titlebar pill, plus eight per-bot glyphs in `gui/icons/`: the Ovin ram (`ovin`) and `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`. Each bot has `icon` (one of those glyph names or `null` for automatic); automatic uses the mascot mark as the default bot avatar, while explicit glyphs remain selectable. Avatars are rounded badges tinted with the bot's `color` when valid hex (else accent/text tone).
+- **Icons and avatars** — ships the Ovin bird brand mark as an exact trace of the reference bird logo: a full-color purple-circle/white-bird logo (`gui/icons/mascot-logo.svg`, used in the sidebar header, Home dashboard and Bots panel brand badge, with the icon as fallback) and its monochrome `currentColor` silhouette (`gui/icons/mascot.svg`, used for the titlebar pill, Bots panel tab/icon and automatic bot avatars), plus twelve per-bot glyphs in `gui/icons/`: the Ovin ram (`ovin`), `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`, and the bird family (`bird`, `bird-spark`, `bird-bolt`, `bird-code`) using the exact clipped bird silhouette with existing accents. Each bot has `icon` (one of those glyph names or `null` for automatic); automatic uses the mascot bird mark as the default bot avatar, while explicit glyphs remain selectable. Avatars are circles filled with the bot's `color` when valid hex, else brand purple `#6D3DC4`, with the glyph always white `#ffffff` clipped to the circle.
 - **Grouped by server connection** — lists `Servers.List()` with a server health indicator, server name, optional label and a **local** / **remote** badge (plus `active`). Per-server data uses `Server.RpcAsync("bot", method, input, { server, directory })` after resolving the location via `GET /api/location` (falling back to the server default).
 - **Bot cards** — rendered as a wrapping responsive row per server (cards start at 240 pt, grow up to 420 pt and wrap to one per row when narrow): 32 pt avatar, name (truncated with tooltip), active/busy markers, badges (`running`/`queued`/`scheduled`/`failed`/`done`), context usage (`Model: … · Context: N%` with a slim context-usage bar; message/token details and a persona preview in the tooltip), a persona indicator when a system prompt is set, server badge (the server label folds into its tooltip), and **Open chat** plus compact icon-only **Edit** / **Delete** buttons with tooltips; rows, actions and toolbars wrap on narrow widths.
 - **Dedicated Bots panel** — registered with the Desktop Layout service (`AddPanel` id `bots`, title **Bots**, icon `mascot`, width 520) and opened in session routes; a full-height view with brand header, live summary (`N bots · X busy · Y running tasks · Z servers`), a search field (`Search bots…`) and **New bot** / **Refresh** actions, plus scrollable per-server sections (all bots, all states, wrapping responsive cards; toolbars and section headers wrap on narrow widths). Search tokens (whitespace-separated, case-insensitive) must all match the bot name, id, model or server name/label; non-matching bots are hidden, a server section with no match shows `No bots match "…" on this server.` and a `Showing N of M bots` line with **Clear search** appears while filtering. Outside sessions, or if the panel cannot open, it falls back to the dashboard dialog, which shares the same search state. The panel render is memoized on the polling/event signal and search editor version like the slots.
 - **Opening a bot** — calls `ensureChat`, then `Tabs.Open({ server, sessionId, focus: true })` to open its chat in the main UI. The GUI creates no sessions or prompts itself; `ensureChat` owns creation and `Tabs.Open` needs no extra capability.
-- **New bot dialog** — ready **Server**, **Name**, optional **Icon** (visual picker showing Auto/mascot and the eight glyphs, with the current pick highlighted; Auto uses the mascot mark), optional **Model** (picker from `/api/model` or free text), optional **Persona / system prompt**; calls `createBot` with `icon` when picked, shows a toast, refreshes the list and does **not** auto-open the chat. Color is set from the Edit bot dialog.
-- **Edit bot dialog** — each bot card has an **Edit** action that opens a prefilled dialog for the bot's own read-only server: **Name** (required), **Icon** (visual picker showing Auto/mascot and the eight glyphs, with the current pick highlighted; Auto uses the mascot mark and sends `null`), **Color** (optional hex field with validation, a preview and preset swatches; blank sends `null`), **Model** (free text plus a picker from the server's `/api/model`; blank sends `null`), and **Persona / system prompt** (multiline; blank sends `null`). It submits `updateBot` with trimmed values and explicit `null` for cleared optional fields, disables the form while saving, keeps the dialog open with the RPC error text on failure (including a `null` bot for an unknown id), and on success resets and closes the dialog, toasts **Bot updated**, refreshes the server and bumps the render. Cancel or dismiss resets the edit form.
+- **New bot dialog** — ready **Server**, **Name**, optional **Icon** (visual picker showing Auto/mascot and the twelve glyphs, with the current pick highlighted; Auto uses the mascot mark), optional **Model** (single select populated from the host model catalog `Models.List()` for the current server, with a `GET /api/model` fallback for other servers; the default option leaves the model unset), optional **Persona / system prompt**; calls `createBot` with `icon` when picked, shows a toast, refreshes the list and does **not** auto-open the chat. Color is set from the Edit bot dialog.
+- **Edit bot dialog** — each bot card has an **Edit** action that opens a prefilled dialog for the bot's own read-only server: **Name** (required), **Icon** (visual picker showing Auto/mascot and the twelve glyphs, with the current pick highlighted; Auto uses the mascot mark and sends `null`), **Color** (optional hex field with validation, a preview and preset swatches; blank sends `null`), **Model** (single select from the same host catalog with `/api/model` fallback; a bot's current model is kept as an option when the catalog lacks it; the default option clears the model and sends `null`), and **Persona / system prompt** (multiline; blank sends `null`). It submits `updateBot` with trimmed values and explicit `null` for cleared optional fields, disables the form while saving, keeps the dialog open with the RPC error text on failure (including a `null` bot for an unknown id), and on success resets and closes the dialog, toasts **Bot updated**, refreshes the server and bumps the render. Cancel or dismiss resets the edit form.
 - **Delete** — confirm dialog then `deleteBot`: cancels the bot's tasks, removes its own memory bucket (shared memory is untouched), clears its chat's `bot.memory` and `bot.team` instructions, keeps its chat session.
 - **Refresh** — manual buttons, 5-second poll (skipped while hidden), debounced `session.*` events via `Server.OnEvent("session.", { allServers: true })`, server-list changes, and focus/visibility changes.
 - **Unavailable servers** — a server whose plugin is unreachable shows `opencode-bot not available on this server` (sidebar: `opencode-bot not available`); when the main-bot rail is shown, unavailable/error/not-ready servers remain visible as compact muted lines beneath it.
-- **Charts and reports in chat** — the host `AddCodeBlock` renderer for language `ovin-report` turns a fenced, data-only JSON block (spec: [`docs/reports.md`](docs/reports.md)) into an interactive card:
-  - **Components** — `metrics` tiles, `chart` (`line`/`bar`/`sparkline`, rendered with a native primitive bar view: one row per label, sampled to 12 rows, first series only, with value labels and a multi-series note), `table` (client-side sortable headers), `progress` bars, `callout` notes, `tabs` and collapsible `details`; unknown/invalid pieces are skipped or clamped, and an incomplete or invalid block (invalid JSON, wrong `version`, missing `title`/`components`) returns `null` so the host keeps showing the raw highlighted code while the reply streams. Once the complete JSON is present the card renders even if trailing prose is still streaming.
+- **Charts and reports in chat** — two paths for visual answers:
+  - **In-chat charts and cards (native `ui` outlines)** — bots emit a fenced `ui` block in the native Rune outline syntax; OpenCode Desktop renders it natively with zero plugin registration (built-in `rune-ui`, verified on Desktop 2.6.4). Agents use `box`, `row`/`col`, `title`, `text`, `kv`, `item`, `chips`, `rule` and optional `toggle`/`button`/`field`/`say` parts, tone words like `{done}`/`{risk}`/`{proposal}` and 2-space indentation (limits: 120 lines, 32 words per line, 4 nested frames). There is no chart or table part: charts use `text` rows with Unicode block bars and tables use `kv`/`item`/`text` rows. Bots compose the responsive component system — SummaryCard, MetricGrid, BarChartCard, ProgressCard/ProgressList, StatusList, DataTableCard, ComparisonCard, CalloutCard, TimelineCard/ChecklistCard, ControlsCard and composite dashboards — documented in [`docs/ui-components.md`](docs/ui-components.md); the bot prompt carries a compact version. Raw catalog, rules and validated examples: [`docs/rune-ui.md`](docs/rune-ui.md); compact examples are below.
+  - **Full reports (`ovin-report` JSON, Reports panel)** — data-only JSON protocol (spec: [`docs/reports.md`](docs/reports.md)). In current Desktop stable (2.6.4–2.6.6 and tag `v2.6.7`) plugin `AddCodeBlock` renderers are not invoked for custom fence languages (upstream issue #74182; fix PR #74193 merged on dev, not yet in a released/tagged build), so an `ovin-report` block shows as highlighted code in chat. Use it only for full reports in the Reports panel; the hover **Open report in panel** action (`AddCodeBlockAction`), the panel and **Bots: Open reports** work today, and inline rendering resumes once Desktop ships PR #74193.
+  - **Report components** — `metrics` tiles, `chart` (`line`/`bar`/`sparkline`, rendered with a native primitive bar view: one row per label, sampled to 12 rows, first series only, with value labels and a multi-series note), `table` (client-side sortable headers), `progress` bars, `callout` notes, `tabs` and collapsible `details`; unknown/invalid pieces are skipped or clamped, and an incomplete or invalid block (invalid JSON, wrong `version`, missing `title`/`components`) returns `null`; once the complete JSON is present the card renders even if trailing prose is still streaming.
   - **Chat preview** — header with icon, title, subtitle and **Open in panel**, the markdown `summary`, the first 3 top-level components, then `+N more sections` and **See full report** when the report is longer.
   - **Code block action** — `open-report` (**Open report in panel**) parses the block; when the complete valid JSON is present (even while streaming) it stores/selects the report and opens the Reports panel; incomplete or invalid blocks are ignored.
   - **Reports panel** — `AddPanel` id `reports` (title **Reports**, icon `window-analytics`, width 560), opened with `Layout.OpenPanel("reports")` or the palette command **Bots: Open reports**. It filters stored reports by the session, offers a tab picker when there are several, shows an empty state when none exist and renders the selected report in full (no preview cap).
   - **Storage** — plugin `Store` key `opencode-bot.reports` (global plain JSON array, shared across windows): entries `{ id, sessionId, title, report, createdAt, updatedAt }`, deduped by `id = r_<hash(sessionId + code)>` (re-opening updates `updatedAt` and moves it to the top), capped at 40 total (oldest `updatedAt` evicted); the selected report id is remembered per session; `reportsStore.Changed` + `Version()` keep the panel reactive.
   - **Diagnostics and fallbacks** — invalid or incomplete JSON still returns `null` so the host keeps the raw highlighted code; render exceptions no longer vanish silently: the code block shows a visible **Report render failed** card (also logged with `console.error`), a component that throws renders an inline `Could not render <type>: <message>` line, and charts always use the native primitive bar view (host `ui.chart` is intentionally not used for now, for compatibility).
-  - **Fallback** — CLI, TUI and older Desktop clients show the fenced JSON as highlighted code; the bot prompt asks for real data only, no HTML/JS and no secrets.
-- **Verification note** — typechecked against Desktop 2.6.6 GUI types and smoke-tested with a mocked host; not exercised in a live Desktop install here, so rendering (including `ovin-report` charts/reports), interactions and the enable/approval prompt remain unverified.
+  - **Fallback** — CLI, TUI and current Desktop stable (until PR #74193 ships) show the fenced `ovin-report` JSON as highlighted code; the bot prompt asks for real data only, no secrets, native `ui` for chat charts, and `ovin-report` only for Reports-panel reports.
+- **Verification note** — native `ui` examples in the prompt, docs (including every component template in [`docs/ui-components.md`](docs/ui-components.md)) and this README are validated with the Desktop 2.6.4 binary (`opencode --check-ui`, exit 0) and render through the built-in `rune-ui`; the `ovin-report` renderer is typechecked against Desktop 2.6.6 GUI types and smoke-tested with a mocked host, and its inline `AddCodeBlock` path is not invoked by current Desktop stable pending PR #74193 (the Reports panel and hover action are unaffected).
+
+### Native `ui` examples
+
+Metrics and status card:
+
+```ui
+box CI health · main
+  kv Pass rate: {done} 96% · +4 pts
+  kv Flaky tests: {risk} 2 · test/engine.test.ts
+  rule
+  item {done} Unit suite · 214 passed
+  item {working} Release notes · draft
+  chips main, 7 runs, 96% pass
+```
+
+Unicode bar chart:
+
+```ui
+box p95 latency · ms
+  text POST /api/chat  ██████████  412
+  text GET  /api/feed  ██████░░░░  208
+  text GET  /api/users ███░░░░░░░   96
+  rule
+  kv Fastest: {done} GET /api/users · 96 ms
+```
 
 ## Command reference (`/bot`)
 
@@ -256,9 +286,10 @@ counts, context: { messages, tokens, window, percent } | null, memoryCount }` �
 `memoryCount` is the bot's bucket count plus the shared bucket, `busy` reflects the chat's live state,
 and `percent` is a fraction (`tokens / window`, 0 when the window is unknown); `tokens` sums the last
 assistant message's token usage (an approximation; see Persistent chat). `icon` is one of
-`ovin`, `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`, or `null` for automatic (the GUI
-shows the mascot mark for every automatic bot). Invalid icons fail validation with
-`Invalid icon "<value>". Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench.`
+`ovin`, `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`, `bird`, `bird-spark`,
+`bird-bolt`, `bird-code`, or `null` for automatic (the GUI shows the mascot bird mark for every
+automatic bot). Invalid icons fail validation with
+`Invalid icon "<value>". Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code.`
 Tasks have required `botId`, plus optional `model` (explicit per-task override, never written by a
 run), `lastModel` (model used for the most recent run), `sessionID` (the bot's persistent chat) and
 delegation lineage `fromBotId` (delegating bot) / `parentTaskId` (caller's running task).
@@ -380,7 +411,7 @@ Storage is normalized automatically on first start; no manual steps are needed:
 - **Leader handoff latency.** Only the leader executes tasks; other locations rely on `tickMs` (default 15 s) for pickup and lease expiry (`max(30s, 2 × tickMs)`) for failover. The lease is best-effort (a narrow race is possible between plugin instances in the same server process), not hard mutual exclusion.
 - **Timer-based routines.** `every` durations are polled every `tickMs`, not wall-clock cron; no cron expressions or timezones yet. Native Automations API integration on OpenCode 2.6+ (`ctx.experimental.automation`, available from 2.5) is roadmap so routines can become native automations instead of plugin timers.
 - **Push needs OpenCode 2.5+.** On 2.3.2/2.4 `ctx.experimental.push` is skipped; results still land in the bot's chat and task record (plus the synthetic summary when the origin differs).
-- **Desktop GUI needs OpenCode Desktop 2.6.x+.** Typechecked against the 2.6.6 GUI types and host-mocked smoke-tested; the `ovin-report` renderer, Reports panel and interactions are verified by typecheck (the report streaming regression fix follows Desktop 2.6.4 host behavior). No tasks/routines/history panel and **no Memory tab yet** in the GUI (the memory RPC is ready); New bot has no color field (use Edit bot). Reports are stored in the Desktop plugin `Store` (capped at 40 total, no delete UI yet).
+- **Desktop GUI needs OpenCode Desktop 2.6.x+.** Native `ui` outlines render in Desktop 2.6.4 through the built-in `rune-ui` and are validated with `opencode --check-ui`. The `ovin-report` renderer is typechecked against the 2.6.6 GUI types and host-mocked, but current Desktop stable (2.6.4–2.6.6 and tag `v2.6.7`) never invokes custom `AddCodeBlock` renderers inline (upstream issue #74182; fix PR #74193 not yet released), so `ovin-report` stays a highlighted code block in chat with the working **Open report in panel** action, Reports panel and **Bots: Open reports** command. No tasks/routines/history panel and **no Memory tab yet** in the GUI (the memory RPC is ready); New bot has no color field (use Edit bot). Reports are stored in the Desktop plugin `Store` (capped at 40 total, no delete UI yet).
 - **Memory search is keyword-based.** No embeddings or semantic search; tokenization/ranking is heuristic (EN + ES stopwords, diacritics, prefix/inflection, substring fallback), and memory is per server with no cross-server sync.
 - **Bounded digest.** `bot.memory` is a compact approximation (pinned items, recent non-task/summary/chat titles + previews, latest summary titles) limited by `memoryDigestBytes`; details require `bot_recall`, and overflow shows a `bot_recall` pointer. Instruction updates can append system messages to the session; diff-only writes minimize them.
 - **Capture and sanitization are best-effort.** Auto-capture is leader-gated (`memoryCapture: false` disables it; manual saves still work); compaction-summary sanitization is heuristic and may miss foreign boilerplate variants; the chat log is a rolling window (≤4000 chars, drops oldest lines); successful task runs with an empty result are not captured; compaction summaries need `session.compaction.ended` text (empty/native-only summaries are skipped).
@@ -407,9 +438,11 @@ src/rpc.ts              RPC contract exported as BotRpc (RPC id "bot", 20 method
 src/tui.tsx             TUI plugin: Bot palette/slash commands
 src/bot/                engine, memory engine (memory.ts), storage, runtime adapter, options, commands, text
 gui/                    Desktop GUI half: plugin.toml + init.ts (Bots dashboard, sidebar rail, Bots panel, ovin-report code block renderer + Reports panel)
-gui/icons/              Desktop GUI SVG icons: mascot.svg brand mark + per-bot glyphs (ovin, spark, bolt, code, leaf, orbit, shield, wrench)
+gui/icons/              Desktop GUI SVG icons: mascot.svg monochrome bird brand mark, mascot-logo.svg full-color bird logo + per-bot glyphs (ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code)
 examples/opencode.jsonc example configuration
-docs/reports.md         ovin-report protocol: JSON schema, components, interactions, storage, examples
+docs/ui-components.md   responsive `ui` card component system: SummaryCard, MetricGrid, BarChartCard, Progress/Status/DataTable/Comparison/Callout/Timeline/Controls cards, composite dashboard, narrow-width behavior and validated templates
+docs/rune-ui.md         native `ui` outlines: rules, limits, tone words, parts catalog, validated chart/card/table/layout/control examples
+docs/reports.md         ovin-report protocol: JSON schema, components, interactions, storage, examples (Reports-panel path; inline renderer pending Desktop PR #74193)
 docs/research.md        Dec 2026 personal-agent landscape research snapshot (still the landscape reference)
 ```
 

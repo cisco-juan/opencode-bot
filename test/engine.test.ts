@@ -484,7 +484,7 @@ test("createBot validates input, stores bots in order and makes the first bot ac
   await assert.rejects(() => h.engine.createBot({ name: "Bad", color: "red" }), /Invalid color "red"/);
   await assert.rejects(
     () => h.engine.createBot({ name: "Bad", icon: "rocket" }),
-    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code\./,
   );
 
   bots = await h.engine.listBots();
@@ -550,6 +550,7 @@ test("updateBot validates fields, switches the chat model and syncs identity", a
 
   // Icon: set, change, omit keeps, empty string and null clear.
   assert.equal((await h.engine.updateBot({ id: work.id, icon: "shield" }))?.icon, "shield");
+  assert.equal((await h.engine.updateBot({ id: work.id, icon: "bird-spark" }))?.icon, "bird-spark");
   assert.equal((await h.engine.updateBot({ id: work.id, icon: "bolt" }))?.icon, "bolt");
   assert.equal((await h.engine.updateBot({ id: work.id, name: "Ops" }))?.icon, "bolt");
   assert.equal((await h.engine.updateBot({ id: work.id, icon: "" }))?.icon, null);
@@ -562,7 +563,7 @@ test("updateBot validates fields, switches the chat model and syncs identity", a
   await assert.rejects(() => h.engine.updateBot({ id: work.id, color: "blue" }), /Invalid color/);
   await assert.rejects(
     () => h.engine.updateBot({ id: work.id, icon: "rocket" }),
-    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code\./,
   );
 
   // An empty-string model also clears.

@@ -18,6 +18,7 @@ const EVENT_DEBOUNCE_MS = 500
 const REQUEST_TIMEOUT_S = 15
 const LOCATION_TIMEOUT_S = 8
 const MAX_MODEL_OPTIONS = 200
+const DEFAULT_MODEL_VALUE = "__default__"
 
 const DIALOG_DASHBOARD = "opencode-bot.dashboard"
 const DIALOG_NEW_BOT = "opencode-bot.new"
@@ -40,7 +41,7 @@ const BOT_COLOR_SWATCHES = [
   "#6b7280",
 ]
 
-const BOT_ICON_NAMES = ["ovin", "spark", "bolt", "code", "leaf", "orbit", "shield", "wrench"] as const
+const BOT_ICON_NAMES = ["ovin", "spark", "bolt", "code", "leaf", "orbit", "shield", "wrench", "bird", "bird-spark", "bird-bolt", "bird-code"] as const
 type BotIconName = (typeof BOT_ICON_NAMES)[number]
 
 const BOT_ICON_LABELS: Record<BotIconName, string> = {
@@ -52,6 +53,10 @@ const BOT_ICON_LABELS: Record<BotIconName, string> = {
   orbit: "Orbit",
   shield: "Shield",
   wrench: "Wrench",
+  bird: "Bird",
+  "bird-spark": "Bird Spark",
+  "bird-bolt": "Bird Bolt",
+  "bird-code": "Bird Code",
 }
 
 interface BotCounts {
@@ -294,10 +299,21 @@ function botIconPickGlyph(value: string): BotIconName | "mascot" {
   return isBotIconName(normalized) ? normalized : "mascot"
 }
 
-function botGlyphColor(bot: BotInfo): Color {
+const BOT_AVATAR_DEFAULT_FILL: HexColor = "#6D3DC4"
+
+/**
+ * Exact bird glyphs are traced with the circle edge already baked into the
+ * silhouette (viewBox radius 12/24), so they map 1:1 onto the avatar disc when
+ * centred at full size instead of being pinned and cropped like other glyphs.
+ */
+function isExactBirdGlyph(name: BotIconName | "mascot"): boolean {
+  return name === "mascot" || name === "bird" || name === "bird-spark" || name === "bird-bolt" || name === "bird-code"
+}
+
+/** Avatar disc color: the bot's valid hex color, else the brand purple. */
+function botAvatarFill(bot: BotInfo): HexColor {
   if (bot.color && BOT_COLOR_RE.test(bot.color)) return bot.color as HexColor
-  if (bot.busy) return "accent"
-  return "icon-strong"
+  return BOT_AVATAR_DEFAULT_FILL
 }
 
 interface BotAvatarOptions {
@@ -306,26 +322,40 @@ interface BotAvatarOptions {
   busy?: boolean
 }
 
-/** Rounded avatar badge with the bot's glyph, tinted with its color when valid hex. */
+/** Rounded avatar badge with the bot's glyph: white glyph on its color disc. */
 function botAvatar(bot: BotInfo, size: number, opts: BotAvatarOptions = {}): UiNode {
   const active = opts.active === true || bot.active
   const busy = opts.busy === true || bot.busy
-  const iconSize = Math.max(10, Math.round(size * 0.56))
+  const radius = Math.round(size / 2)
+  const glyph = botAvatarIcon(bot)
+  const exactBird = isExactBirdGlyph(glyph)
+  // Exact bird glyphs carry the circle-edge cut and fill the disc 1:1; other
+  // glyphs fill the disc and hang below its bottom edge so the circular clip
+  // cuts the lower part, like the brand mark stamped on the disc.
+  const iconSize = exactBird ? size : Math.max(10, Math.round(size))
+  const pin = exactBird
+    ? { left: 0, top: 0 }
+    : { left: Math.round((size - iconSize) / 2), bottom: -Math.round(size * 0.2) }
   return ui.box(
     {
       key: opts.key ?? "avatar",
       w: size,
       h: size,
-      radius: Math.round(size / 2),
-      fill: "bg-weak",
+      radius,
+      clip: radius,
+      fill: botAvatarFill(bot),
       border: active ? "accent" : busy ? "border-strong" : "border-base",
       borderWidth: 1,
-      center: true,
-      align: "center",
-      justify: "center",
       shrink: false,
     },
-    [ui.icon(botAvatarIcon(bot), { key: "glyph", size: iconSize, color: botGlyphColor(bot) })],
+    [
+      ui.icon(glyph, {
+        key: "glyph",
+        size: iconSize,
+        color: "#ffffff",
+        pin,
+      }),
+    ],
   )
 }
 
@@ -382,39 +412,110 @@ function extractDirectory(json: unknown): string | undefined {
   return undefined
 }
 
-function extractModels(json: unknown): ModelOption[] {
-  if (!json) return []
-  let raw: unknown[] = []
-  if (Array.isArray(json)) raw = json
-  else if (isRecord(json)) {
-    if (Array.isArray(json.data)) raw = json.data
-    else if (Array.isArray(json.models)) raw = json.models
-  }
+function modelOptionFromParts(provider: string, id: string, name: string, providerName: string): ModelOption {
+  const value = `${provider}/${id}`
+  const trimmedName = name.trim()
+  const trimmedProvider = providerName.trim()
+  let label = value
+  if (trimmedName && trimmedName !== id && trimmedName !== value) label = `${trimmedName} — ${value}`
+  else if (!trimmedName && trimmedProvider) label = `${trimmedProvider} — ${value}`
+  return { value, label }
+}
+
+/** Maps the host `Models.List()` catalog (`ModelEntry[]`) to selector options. */
+function modelOptionsFromHost(entries: unknown): ModelOption[] {
+  if (!Array.isArray(entries)) return []
   const seen: Record<string, boolean> = {}
   const options: ModelOption[] = []
-  for (const item of raw) {
+  for (const item of entries) {
+    if (options.length >= MAX_MODEL_OPTIONS) break
     if (!isRecord(item)) continue
-    if (item.enabled === false) continue
-    if (typeof item.status === "string" && item.status === "deprecated") continue
-    const provider =
-      typeof item.providerID === "string" && item.providerID
-        ? item.providerID
-        : typeof item.providerId === "string"
-          ? item.providerId
-          : ""
-    const id =
-      typeof item.modelID === "string" && item.modelID
-        ? item.modelID
-        : typeof item.id === "string" && item.id
-          ? item.id
-          : ""
+    const provider = typeof item.providerId === "string" ? item.providerId.trim() : ""
+    const id = typeof item.modelId === "string" ? item.modelId.trim() : ""
     if (!provider || !id) continue
     const value = `${provider}/${id}`
     if (seen[value]) continue
     seen[value] = true
     const name = typeof item.name === "string" ? item.name : ""
-    options.push({ value, label: name && name !== id ? `${name} — ${value}` : value })
+    const providerName = typeof item.providerName === "string" ? item.providerName : ""
+    options.push(modelOptionFromParts(provider, id, name, providerName))
+  }
+  return options
+}
+
+function extractModelList(json: unknown): unknown[] {
+  if (Array.isArray(json)) return json
+  if (!isRecord(json)) return []
+  if (Array.isArray(json.data)) return json.data
+  if (Array.isArray(json.models)) return json.models
+  if (isRecord(json.data)) {
+    if (Array.isArray(json.data.models)) return json.data.models
+    if (Array.isArray(json.data.data)) return json.data.data
+  }
+  if (Array.isArray(json.providers)) return json.providers
+  return []
+}
+
+function extractModels(json: unknown): ModelOption[] {
+  if (!json) return []
+  const raw = extractModelList(json)
+  const seen: Record<string, boolean> = {}
+  const options: ModelOption[] = []
+  const add = (item: Record<string, any>, fallbackProvider: string): void => {
+    if (options.length >= MAX_MODEL_OPTIONS) return
+    if (item.enabled === false) return
+    if (typeof item.status === "string") {
+      const status = item.status.toLowerCase()
+      if (status === "deprecated" || status === "disabled") return
+    }
+    const rawProvider = item.providerID ?? item.providerId ?? item.provider
+    let provider = ""
+    if (typeof rawProvider === "string" && rawProvider) provider = rawProvider
+    else if (isRecord(rawProvider)) {
+      if (typeof rawProvider.id === "string" && rawProvider.id) provider = rawProvider.id
+      else if (typeof rawProvider.providerID === "string" && rawProvider.providerID) provider = rawProvider.providerID
+      else if (typeof rawProvider.providerId === "string" && rawProvider.providerId) provider = rawProvider.providerId
+    }
+    if (!provider) provider = fallbackProvider
+    const rawId = item.modelID ?? item.modelId ?? item.id
+    let id = typeof rawId === "string" ? rawId : ""
+    if (!id && typeof item.model === "string") id = item.model
+    if (!provider || !id) return
+    const value = `${provider}/${id}`
+    if (seen[value]) return
+    seen[value] = true
+    const name = typeof item.name === "string" ? item.name : ""
+    const providerName =
+      typeof item.providerName === "string"
+        ? item.providerName
+        : typeof item.provider_name === "string"
+          ? item.provider_name
+          : isRecord(rawProvider) && typeof rawProvider.name === "string"
+            ? rawProvider.name
+            : ""
+    options.push(modelOptionFromParts(provider, id, name, providerName))
+  }
+  for (const item of raw) {
     if (options.length >= MAX_MODEL_OPTIONS) break
+    if (!isRecord(item)) continue
+    const nested = item.models
+    if (Array.isArray(nested)) {
+      const rawProvider = item.providerID ?? item.providerId ?? item.provider
+      const groupProvider =
+        typeof rawProvider === "string"
+          ? rawProvider
+          : isRecord(rawProvider) && typeof rawProvider.id === "string"
+            ? rawProvider.id
+            : typeof item.id === "string"
+              ? item.id
+              : ""
+      for (const child of nested) {
+        if (options.length >= MAX_MODEL_OPTIONS) break
+        if (isRecord(child)) add(child, groupProvider)
+      }
+      continue
+    }
+    add(item, "")
   }
   return options
 }
@@ -848,13 +949,17 @@ export default plugin.defineWindow((ctx) => {
   const App = ctx.GetService("App")
   const Layout = ctx.GetService("Layout")
   const Store = ctx.GetService("Store")
+  let Models: ModelsService | null = null
+  try {
+    Models = ctx.GetService("Models")
+  } catch {
+    Models = null
+  }
 
   const changed = ctx.CreateSignal()
   const nameEditor = ctx.CreateEditor("")
-  const modelEditor = ctx.CreateEditor("")
   const systemEditor = ctx.CreateEditor("")
   const editNameEditor = ctx.CreateEditor("")
-  const editModelEditor = ctx.CreateEditor("")
   const editSystemEditor = ctx.CreateEditor("")
   const editColorEditor = ctx.CreateEditor("")
   const searchEditor = ctx.CreateEditor("")
@@ -1436,11 +1541,20 @@ export default plugin.defineWindow((ctx) => {
       nameEditor.SetText("")
     } catch {}
     try {
-      modelEditor.SetText("")
-    } catch {}
-    try {
       systemEditor.SetText("")
     } catch {}
+  }
+
+  /** Host catalog for the window's current server; empty for other servers or when unavailable. */
+  function hostModelOptions(serverKey: string): ModelOption[] {
+    if (!Models || !serverKey) return []
+    try {
+      const current = currentServerKey(snapshotServers())
+      if (!current || current !== serverKey) return []
+      return modelOptionsFromHost(Models.List())
+    } catch {
+      return []
+    }
   }
 
   function fetchModels(serverKey: string): void {
@@ -1451,6 +1565,15 @@ export default plugin.defineWindow((ctx) => {
     form.modelsError = ""
     form.modelsLoading = serverKey.length > 0
     if (!serverKey) {
+      form.modelPick = ""
+      bump()
+      return
+    }
+    const hostOptions = hostModelOptions(serverKey)
+    if (hostOptions.length > 0) {
+      form.models = hostOptions
+      form.modelsLoading = false
+      if (form.modelPick && !hostOptions.some((option) => option.value === form.modelPick)) form.modelPick = ""
       bump()
       return
     }
@@ -1468,7 +1591,7 @@ export default plugin.defineWindow((ctx) => {
           failure = "Could not load models from this server."
         } else {
           options = extractModels(res.json)
-          if (options.length === 0) failure = "No models reported by this server. Enter a model reference manually."
+          if (options.length === 0) failure = "No models reported by this server."
         }
       } catch {
         if (disposed || form.modelsAttempt !== attempt) return
@@ -1478,6 +1601,7 @@ export default plugin.defineWindow((ctx) => {
       form.models = options
       form.modelsLoading = false
       form.modelsError = failure
+      if (form.modelPick && !options.some((option) => option.value === form.modelPick)) form.modelPick = ""
       bump()
     })
   }
@@ -1523,7 +1647,7 @@ export default plugin.defineWindow((ctx) => {
       return
     }
     const input: Record<string, unknown> = { name }
-    const model = editorText(modelEditor).trim()
+    const model = form.modelPick.trim()
     if (model) input.model = model
     const system = editorText(systemEditor).trim()
     if (system) input.system = system
@@ -1592,9 +1716,6 @@ export default plugin.defineWindow((ctx) => {
       editNameEditor.SetText("")
     } catch {}
     try {
-      editModelEditor.SetText("")
-    } catch {}
-    try {
       editSystemEditor.SetText("")
     } catch {}
     try {
@@ -1613,6 +1734,13 @@ export default plugin.defineWindow((ctx) => {
       bump()
       return
     }
+    const hostOptions = hostModelOptions(serverKey)
+    if (hostOptions.length > 0) {
+      edit.models = hostOptions
+      edit.modelsLoading = false
+      bump()
+      return
+    }
     bump()
     task.spawn(async () => {
       let options: ModelOption[] = []
@@ -1627,7 +1755,7 @@ export default plugin.defineWindow((ctx) => {
           failure = "Could not load models from this server."
         } else {
           options = extractModels(res.json)
-          if (options.length === 0) failure = "No models reported by this server. Enter a model reference manually."
+          if (options.length === 0) failure = "No models reported by this server."
         }
       } catch {
         if (disposed || edit.modelsAttempt !== attempt) return
@@ -1646,13 +1774,11 @@ export default plugin.defineWindow((ctx) => {
     edit.server = server.key
     edit.botId = bot.id
     edit.botName = bot.name
+    edit.modelPick = (bot.model ?? "").trim()
     const icon = bot.icon ? bot.icon.trim().toLowerCase() : ""
     edit.iconPick = isBotIconName(icon) ? icon : ""
     try {
       editNameEditor.SetText(bot.name)
-    } catch {}
-    try {
-      editModelEditor.SetText(bot.model ?? "")
     } catch {}
     try {
       editSystemEditor.SetText(bot.system ?? "")
@@ -1691,7 +1817,7 @@ export default plugin.defineWindow((ctx) => {
     const servers = snapshotServers()
     const server = servers.find((item) => item.key === edit.server)
     const name = editorText(editNameEditor).trim()
-    const model = editorText(editModelEditor).trim()
+    const model = edit.modelPick.trim()
     const system = editorText(editSystemEditor).trim()
     const color = editorText(editColorEditor).trim()
     edit.nameInvalid = name.length === 0
@@ -1855,7 +1981,7 @@ export default plugin.defineWindow((ctx) => {
       return ui.col(
         {
           key: `icon-${value || "auto"}`,
-          minW: 64,
+          minW: 60,
           maxW: 88,
           grow: 1,
           shrink: true,
@@ -1882,7 +2008,7 @@ export default plugin.defineWindow((ctx) => {
           }),
         },
         [
-          ui.icon(glyph, { key: "glyph", size: 18, color: active ? "accent" : "icon-base" }),
+          ui.icon(glyph, { key: "glyph", size: 18, color: active ? "accent" : "icon-base", shrink: false }),
           ui.row({ key: "label-row", w: "full", align: "center", justify: "center", gap: 3, minW: 0 }, [
             ui.text(label, {
               key: "label",
@@ -1893,21 +2019,23 @@ export default plugin.defineWindow((ctx) => {
               shrink: true,
               minW: 0,
             }),
-            active ? ui.icon("circle-check", { key: "check", size: 10, color: "accent" }) : null,
+            active ? ui.icon("circle-check", { key: "check", size: 10, color: "accent", shrink: false }) : null,
           ]),
         ],
       )
     }
     const chosenLabel = botIconPickLabel(selected)
-    return ui.col({ key: "field-icon", w: "full", gap: 4 }, [
+    return ui.col({ key: "field-icon", w: "full", minW: 0, gap: 4 }, [
       ui.row({ key: "label-row", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
-        ui.text("Icon (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.text("Icon (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak", shrink: true, minW: 0 }),
         ui.badge({
           key: "picked",
           text: chosenLabel,
           variant: "accent",
           icon: botIconPickGlyph(selected),
           help: `Selected icon: ${chosenLabel}`,
+          shrink: true,
+          minW: 0,
         }),
       ]),
       ui.row(
@@ -1975,7 +2103,7 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ key: "top", w: "full", align: "center", gap: 8, minW: 0 }, [
           botAvatar(bot, 32, { key: "avatar" }),
           ui.col({ key: "heading", grow: 1, shrink: true, minW: 0, gap: 3 }, [
-            ui.row({ key: "name-row", w: "full", align: "center", gap: 4, wrap: false, minW: 0 }, [
+            ui.row({ key: "name-row", w: "full", align: "center", gap: 4, wrap: true, minW: 0 }, [
               ui.text(bot.name, {
                 key: "name",
                 size: 13,
@@ -2045,6 +2173,8 @@ export default plugin.defineWindow((ctx) => {
             variant: "primary",
             size: "small",
             grow: 1,
+            shrink: true,
+            minW: 0,
             loading: opening,
             disabled: deleting,
             onPress: view.Handler(() => {
@@ -2109,9 +2239,9 @@ export default plugin.defineWindow((ctx) => {
       body.push(ui.text(serverStateLabel(server.state), { key: "state", size: 12, color: "text-weak", wrap: true }))
     } else if (!rt) {
       body.push(
-        ui.row({ key: "loading", align: "center", gap: 6 }, [
+        ui.row({ key: "loading", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
           ui.loader({ key: "loader", size: 12 }),
-          ui.text("Loading bots…", { key: "text", size: 12, color: "text-weak" }),
+          ui.text("Loading bots…", { key: "text", size: 12, color: "text-weak", shrink: true, minW: 0 }),
         ]),
       )
     } else if (rt.phase === "unavailable") {
@@ -2130,9 +2260,9 @@ export default plugin.defineWindow((ctx) => {
         body.push(ui.text("No bots on this server yet.", { key: "empty", size: 12, color: "text-weak", wrap: true }))
       } else {
         body.push(
-          ui.row({ key: "loading", align: "center", gap: 6 }, [
+          ui.row({ key: "loading", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
             ui.loader({ key: "loader", size: 12 }),
-            ui.text("Loading bots…", { key: "text", size: 12, color: "text-weak" }),
+            ui.text("Loading bots…", { key: "text", size: 12, color: "text-weak", shrink: true, minW: 0 }),
           ]),
         )
       }
@@ -2202,6 +2332,7 @@ export default plugin.defineWindow((ctx) => {
       {
         key: `server-${server.key}`,
         w: "full",
+        minW: 0,
         gap: 8,
         pad: 10,
         radius: 10,
@@ -2243,7 +2374,7 @@ export default plugin.defineWindow((ctx) => {
     const body: (UiNode | null)[] = []
     if (servers.length === 0) {
       body.push(
-        ui.col({ key: "no-servers", w: "full", pad: 16, align: "center" }, [
+        ui.col({ key: "no-servers", w: "full", minW: 0, pad: 16, align: "center" }, [
           ui.text("No servers are connected yet. Add one in Settings › Servers to see its bots here.", {
             key: "text",
             size: 12,
@@ -2327,7 +2458,10 @@ export default plugin.defineWindow((ctx) => {
       ui.row({ key: "home-head", w: "full", align: "center", gap: 8, pt: 4, wrap: true, minW: 0 }, [
         ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
           ui.row({ key: "title-row", align: "center", gap: 6, minW: 0 }, [
-            ui.icon("mascot", { key: "icon", size: 16, color: "accent", shrink: false }),
+            ui.image(
+              { key: "brand-logo", src: "icons/mascot-logo.svg", w: 16, h: 16, fit: "contain", label: "Ovin", shrink: false },
+              ui.icon("mascot", { key: "icon", size: 16, color: "accent", shrink: false }),
+            ),
             ui.text("Bots", { key: "title", size: 14, weight: "semibold", color: "text-strong" }),
           ]),
           ui.text("Your bots across every connected server.", {
@@ -2362,7 +2496,12 @@ export default plugin.defineWindow((ctx) => {
         justify: "center",
         shrink: false,
       },
-      [ui.icon("mascot", { key: "glyph", size: 19, color: "accent" })],
+      [
+        ui.image(
+          { key: "brand-logo", src: "icons/mascot-logo.svg", w: 22, h: 22, fit: "contain", label: "Ovin", shrink: false },
+          ui.icon("mascot", { key: "glyph", size: 19, color: "accent" }),
+        ),
+      ],
     )
     return ui.col({ key: "opencode-bot-panel", w: "full", h: "full", fill: "bg-base", gap: 0 }, [
       ui.row({ key: "head", w: "full", align: "center", gap: 8, px: 14, pt: 12, pb: 6, wrap: true, minW: 0 }, [
@@ -2456,11 +2595,11 @@ export default plugin.defineWindow((ctx) => {
     return ui.col(
       {
         key: `bot-${server.key}-${bot.id}`,
-        w: 50,
+        w: 52,
         shrink: false,
         align: "center",
-        gap: 2,
-        py: 4,
+        gap: 1,
+        py: 2,
         px: 2,
         radius: 8,
         hover: "surface-hover",
@@ -2474,7 +2613,7 @@ export default plugin.defineWindow((ctx) => {
         }),
       },
       [
-        botAvatar(bot, 34, { key: "avatar" }),
+        botAvatar(bot, 42, { key: "avatar" }),
         ui.text(bot.name, {
           key: "name",
           size: 10,
@@ -2498,10 +2637,13 @@ export default plugin.defineWindow((ctx) => {
         nodes.push(
           ui.text(`${server.name}: ${label}`, {
             key: `notice-state-${server.key}`,
+            w: "full",
             size: 10,
             color: "text-muted",
             px: 8,
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: `${server.name}: ${label}`,
           }),
         )
@@ -2513,10 +2655,13 @@ export default plugin.defineWindow((ctx) => {
         nodes.push(
           ui.text(`${server.name}: opencode-bot not available`, {
             key: `notice-unavailable-${server.key}`,
+            w: "full",
             size: 10,
             color: "text-muted",
             px: 8,
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: "opencode-bot not available on this server",
           }),
         )
@@ -2525,10 +2670,13 @@ export default plugin.defineWindow((ctx) => {
         nodes.push(
           ui.text(`${server.name}: ${message}`, {
             key: `notice-error-${server.key}`,
+            w: "full",
             size: 10,
             color: "status-danger",
             px: 8,
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: message,
           }),
         )
@@ -2542,22 +2690,35 @@ export default plugin.defineWindow((ctx) => {
     const rt = server.state === "ready" ? runtimes[server.key] : undefined
     const body: (UiNode | null)[] = []
     if (server.state !== "ready") {
-      body.push(ui.text(serverStateLabel(server.state), { key: "state", size: 11, color: "text-muted", truncate: true }))
+      body.push(
+        ui.text(serverStateLabel(server.state), {
+          key: "state",
+          w: "full",
+          size: 11,
+          color: "text-muted",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+        }),
+      )
     } else if (!rt) {
       body.push(
-        ui.row({ key: "loading", align: "center", gap: 5, px: 4 }, [
+        ui.row({ key: "loading", w: "full", align: "center", gap: 5, px: 4, wrap: true, minW: 0 }, [
           ui.loader({ key: "loader", size: 11 }),
-          ui.text("Loading bots…", { key: "text", size: 11, color: "text-muted" }),
+          ui.text("Loading bots…", { key: "text", size: 11, color: "text-muted", shrink: true, minW: 0 }),
         ]),
       )
     } else if (rt.phase === "unavailable") {
       body.push(
         ui.text("opencode-bot not available", {
           key: "unavailable",
+          w: "full",
           size: 11,
           color: "text-muted",
           px: 4,
           truncate: true,
+          shrink: true,
+          minW: 0,
           help: "opencode-bot not available on this server",
         }),
       )
@@ -2566,31 +2727,45 @@ export default plugin.defineWindow((ctx) => {
         body.push(
           ui.text(rt.error || "Could not load bots", {
             key: "error",
+            w: "full",
             size: 11,
             color: "status-danger",
             px: 4,
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: rt.error,
           }),
         )
       } else if (rt.phase === "ready") {
         body.push(
-          ui.row({ key: "empty", w: "full", align: "center", gap: 4, px: 4 }, [
-            ui.text("No bots yet", { key: "text", size: 11, color: "text-muted", grow: 1 }),
+          ui.row({ key: "empty", w: "full", align: "center", gap: 4, px: 4, wrap: true, minW: 0 }, [
+            ui.text("No bots yet", {
+              key: "text",
+              size: 11,
+              color: "text-muted",
+              grow: 1,
+              shrink: true,
+              minW: 0,
+              truncate: true,
+              help: "No bots yet",
+            }),
             ui.button({
               key: "new",
               text: "New bot",
               variant: "ghost-muted",
               size: "small",
+              shrink: true,
+              minW: 0,
               onPress: view.Handler(() => openNewBotDialog(server.key)),
             }),
           ]),
         )
       } else {
         body.push(
-          ui.row({ key: "loading", align: "center", gap: 5, px: 4 }, [
+          ui.row({ key: "loading", w: "full", align: "center", gap: 5, px: 4, wrap: true, minW: 0 }, [
             ui.loader({ key: "loader", size: 11 }),
-            ui.text("Loading bots…", { key: "text", size: 11, color: "text-muted" }),
+            ui.text("Loading bots…", { key: "text", size: 11, color: "text-muted", shrink: true, minW: 0 }),
           ]),
         )
       }
@@ -2599,30 +2774,43 @@ export default plugin.defineWindow((ctx) => {
         body.push(
           ui.text(rt.error || "Could not refresh bots", {
             key: "error",
+            w: "full",
             size: 11,
             color: "status-danger",
             px: 4,
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: rt.error,
           }),
         )
       }
       body.push(
         ui.row(
-          { key: "bot-rail", w: "full", gap: 4, align: "start", wrap: false, scrollX: true, pb: 2 },
+          { key: "bot-rail", w: "full", gap: 2, align: "start", wrap: false, scrollX: true, pb: 2 },
           rt.bots.map((bot) => buildSidebarBotTile(view, server, bot)),
         ),
       )
     }
-    const header = ui.row({ key: "head", w: "full", align: "center", gap: 5 }, [
+    const header = ui.row({ key: "head", w: "full", align: "center", gap: 5, wrap: true, minW: 0 }, [
       ui.serverIndicator({
         key: "indicator",
         health: server.health ?? undefined,
         auth: server.state === "auth",
         connecting: server.state === "starting",
       }),
-      ui.text(server.name, { key: "name", size: 11, weight: "medium", color: "text-weak", truncate: true, grow: 1, shrink: true }),
-      server.label ? ui.badge({ key: "label", text: server.label, variant: "subtle" }) : null,
+      ui.text(server.name, {
+        key: "name",
+        size: 11,
+        weight: "medium",
+        color: "text-weak",
+        truncate: true,
+        grow: 1,
+        shrink: true,
+        minW: 0,
+        help: server.name,
+      }),
+      server.label ? ui.badge({ key: "label", text: server.label, variant: "subtle", help: server.label }) : null,
       server.isLocal && !server.label ? ui.badge({ key: "local", text: "local", variant: "subtle" }) : null,
       active ? ui.badge({ key: "active", text: "active", variant: "accent" }) : null,
     ])
@@ -2636,8 +2824,11 @@ export default plugin.defineWindow((ctx) => {
     const overflow = entries.length - rail.length
     const nodes: (UiNode | null)[] = []
     nodes.push(
-      ui.row({ key: "head", w: "full", align: "center", gap: 4, px: 8, pt: 8, pb: 2 }, [
-        ui.icon("mascot", { key: "icon", size: 13, color: "accent", shrink: false }),
+      ui.row({ key: "head", w: "full", align: "center", gap: 4, px: 8, pt: 8, pb: 2, wrap: true, minW: 0 }, [
+        ui.image(
+          { key: "brand-logo", src: "icons/mascot-logo.svg", w: 13, h: 13, fit: "contain", label: "Ovin", shrink: false },
+          ui.icon("mascot", { key: "icon", size: 13, color: "accent", shrink: false }),
+        ),
         ui.text("Bots", {
           key: "title",
           size: 11,
@@ -2672,6 +2863,8 @@ export default plugin.defineWindow((ctx) => {
           text: "See more",
           variant: "ghost-muted",
           size: "small",
+          shrink: true,
+          minW: 0,
           help: entries.length > 0 ? `See all ${entries.length} bots across your servers` : "See all bots across your servers",
           onPress: view.Handler(() => openBotsInterface()),
         }),
@@ -2697,12 +2890,12 @@ export default plugin.defineWindow((ctx) => {
     )
     if (servers.length === 0) {
       nodes.push(ui.text("No servers connected", { key: "no-servers", size: 11, color: "text-muted", px: 8, py: 4, wrap: true }))
-      return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 4 }, nodes)
+      return ui.col({ key: "opencode-bot-sidebar", w: "full", minW: 0, gap: 4, pb: 4 }, nodes)
     }
     if (rail.length > 0) {
       nodes.push(
         ui.row(
-          { key: "bot-rail", w: "full", gap: 4, px: 6, align: "start", wrap: false, scrollX: true, pb: 1 },
+          { key: "bot-rail", w: "full", gap: 2, px: 6, align: "start", wrap: false, scrollX: true, pb: 1 },
           rail.map((entry) => buildSidebarBotTile(view, entry.server, entry.bot)),
         ),
       )
@@ -2718,10 +2911,10 @@ export default plugin.defineWindow((ctx) => {
         )
       }
       for (const notice of buildSidebarNotices(view, servers)) nodes.push(notice)
-      return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 6 }, nodes)
+      return ui.col({ key: "opencode-bot-sidebar", w: "full", minW: 0, gap: 4, pb: 6 }, nodes)
     }
     for (const server of servers) nodes.push(buildSidebarServer(view, server, activeKey))
-    return ui.col({ key: "opencode-bot-sidebar", w: "full", gap: 4, pb: 6 }, nodes)
+    return ui.col({ key: "opencode-bot-sidebar", w: "full", minW: 0, gap: 4, pb: 6 }, nodes)
   }
 
   function renderSidebar(view: View, props: SidebarSlotProps): UiNode | null {
@@ -2909,9 +3102,20 @@ export default plugin.defineWindow((ctx) => {
 
   function reportSection(key: string, title: string | undefined, body: UiNode[]): UiNode {
     const children: (UiNode | null)[] = []
-    if (title) children.push(ui.text(title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+    if (title) {
+      children.push(
+        ui.text(title, {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+          help: title,
+        }),
+      )
+    }
     for (const node of body) children.push(node)
-    return ui.col({ key, w: "full", gap: 6 }, children)
+    return ui.col({ key, w: "full", minW: 0, gap: 6 }, children)
   }
 
   function logReportError(scope: string, error: unknown): void {
@@ -2926,6 +3130,7 @@ export default plugin.defineWindow((ctx) => {
       {
         key: "report-error",
         w: "full",
+        minW: 0,
         gap: 4,
         pad: 10,
         radius: 8,
@@ -2948,8 +3153,9 @@ export default plugin.defineWindow((ctx) => {
 
   function renderReportMetrics(component: ReportMetricsComponent, reportId: string, path: string): UiNode {
     const key = reportStateKey(reportId, path)
-    const tiles = component.items.map((item, index) =>
-      ui.col(
+    const tiles = component.items.map((item, index) => {
+      const valueText = typeof item.value === "number" ? String(item.value) : item.value
+      return ui.col(
         {
           key: `tile-${index}`,
           gap: 2,
@@ -2958,25 +3164,38 @@ export default plugin.defineWindow((ctx) => {
           fill: "bg-weak",
           border: "border-base",
           borderWidth: 1,
-          minW: 112,
+          minW: 96,
           grow: 1,
           shrink: true,
         },
         [
-          ui.text(item.label, { key: "label", size: 11, color: "text-weak", truncate: true, help: item.label }),
-          ui.text(typeof item.value === "number" ? String(item.value) : item.value, {
+          ui.text(item.label, {
+            key: "label",
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            shrink: true,
+            minW: 0,
+            help: item.label,
+          }),
+          ui.text(valueText, {
             key: "value",
             size: 16,
             weight: "semibold",
             color: metricToneColor(item.tone),
             truncate: true,
+            shrink: true,
+            minW: 0,
+            help: valueText,
           }),
-          item.detail ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true }) : null,
+          item.detail
+            ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true, shrink: true, minW: 0 })
+            : null,
         ],
-      ),
-    )
+      )
+    })
     return reportSection(key, component.title, [
-      ui.row({ key: "tiles", w: "full", gap: 6, wrap: true, align: "stretch" }, tiles),
+      ui.row({ key: "tiles", w: "full", minW: 0, gap: 6, wrap: true, align: "stretch" }, tiles),
     ])
   }
 
@@ -2990,8 +3209,8 @@ export default plugin.defineWindow((ctx) => {
     const labels = component.labels ?? []
     const total = values.length
     if (total === 0) {
-      return ui.col({ key, w: "full", gap: 4 }, [
-        ui.text("No chart data.", { key: "empty", size: 11, color: "text-muted" }),
+      return ui.col({ key, w: "full", minW: 0, gap: 4 }, [
+        ui.text("No chart data.", { key: "empty", size: 11, color: "text-muted", wrap: true }),
       ])
     }
     const maxRows = 12
@@ -3031,19 +3250,31 @@ export default plugin.defineWindow((ctx) => {
       const label = labels[index] && labels[index].trim() ? labels[index] : `#${index + 1}`
       const fraction = typeof value === "number" && Number.isFinite(value) ? (value - lo) / (hi - lo) : 0
       const pct = Math.max(2, Math.min(100, Math.round(fraction * 100)))
+      const valueText = typeof value === "number" ? formatReportNumber(value) : "—"
       rows.push(
-        ui.row({ key: `row-${index}`, w: "full", align: "center", gap: 6 }, [
+        ui.row({ key: `row-${index}`, w: "full", align: "center", gap: 6, minW: 0 }, [
           ui.text(label, {
             key: "label",
             w: 84,
+            minW: 32,
             size: 11,
             color: "text-weak",
             truncate: true,
             help: label,
-            shrink: false,
+            shrink: true,
           }),
           ui.box(
-            { key: "track", grow: 1, h: 10, radius: 3, fill: "bg-weak", border: "border-base", borderWidth: 1, shrink: true },
+            {
+              key: "track",
+              grow: 1,
+              shrink: true,
+              minW: 24,
+              h: 10,
+              radius: 3,
+              fill: "bg-weak",
+              border: "border-base",
+              borderWidth: 1,
+            },
             [
               ui.box({
                 key: "bar",
@@ -3054,15 +3285,17 @@ export default plugin.defineWindow((ctx) => {
               }),
             ],
           ),
-          ui.text(typeof value === "number" ? formatReportNumber(value) : "—", {
+          ui.text(valueText, {
             key: "value",
             w: 56,
+            minW: 0,
             size: 11,
             color: "text-base",
             textAlign: "end",
             truncate: true,
             tabular: true,
-            shrink: false,
+            shrink: true,
+            help: valueText,
           }),
         ]),
       )
@@ -3073,24 +3306,36 @@ export default plugin.defineWindow((ctx) => {
           key: "sampled",
           size: 11,
           color: "text-muted",
+          wrap: true,
         }),
       )
     }
     if (component.series.length > 1) {
       const name = component.series[0].name || "Series 1"
-      rows.push(ui.text(`First series only · ${name}`, { key: "series-hint", size: 11, color: "text-muted" }))
+      rows.push(
+        ui.text(`First series only · ${name}`, { key: "series-hint", size: 11, color: "text-muted", wrap: true }),
+      )
     }
-    return ui.col({ key, w: "full", gap: 4 }, rows)
+    return ui.col({ key, w: "full", minW: 0, gap: 4 }, rows)
   }
 
   function renderReportChart(component: ReportChartComponent, reportId: string, path: string): UiNode {
     const key = reportStateKey(reportId, path)
     const children: (UiNode | null)[] = []
     if (component.title) {
-      children.push(ui.text(component.title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+      children.push(
+        ui.text(component.title, {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+          help: component.title,
+        }),
+      )
     }
     children.push(renderReportChartFallback(component, `${key}/bars`))
-    return ui.col({ key, w: "full", gap: 4 }, children)
+    return ui.col({ key, w: "full", minW: 0, gap: 4 }, children)
   }
 
   function renderReportTable(view: View, component: ReportTableComponent, reportId: string, path: string): UiNode {
@@ -3119,6 +3364,8 @@ export default plugin.defineWindow((ctx) => {
     const tableProps: UiTableProps = {
       key: "table",
       w: "full",
+      minW: 0,
+      shrink: true,
       columns,
       rows,
       rowKey: rowKeyField,
@@ -3142,37 +3389,60 @@ export default plugin.defineWindow((ctx) => {
   function renderReportProgress(component: ReportProgressComponent, reportId: string, path: string): UiNode {
     const key = reportStateKey(reportId, path)
     const items = component.items.map((item, index) =>
-      ui.col({ key: `item-${index}`, w: "full", gap: 3 }, [
-        ui.row({ key: "head", w: "full", align: "center", gap: 6 }, [
+      ui.col({ key: `item-${index}`, w: "full", minW: 0, gap: 3 }, [
+        ui.row({ key: "head", w: "full", align: "center", gap: 6, minW: 0 }, [
           ui.text(item.label, {
             key: "label",
             size: 12,
             color: "text-base",
             grow: 1,
             shrink: true,
+            minW: 0,
             truncate: true,
             help: item.label,
           }),
-          ui.text(`${Math.round(item.value * 100)}%`, { key: "pct", size: 11, color: "text-weak" }),
+          ui.text(`${Math.round(item.value * 100)}%`, {
+            key: "pct",
+            size: 11,
+            color: "text-weak",
+            shrink: false,
+            tabular: true,
+          }),
         ]),
         ui.progressBar({ key: "bar", w: "full", value: item.value * 100, max: 100, height: 6 }),
-        item.detail ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true }) : null,
+        item.detail
+          ? ui.text(item.detail, { key: "detail", size: 11, color: "text-muted", wrap: true, shrink: true, minW: 0 })
+          : null,
       ]),
     )
-    return reportSection(key, component.title, [ui.col({ key: "items", w: "full", gap: 8 }, items)])
+    return reportSection(key, component.title, [
+      ui.col({ key: "items", w: "full", minW: 0, gap: 8 }, items),
+    ])
   }
 
   function renderReportCallout(component: ReportCalloutComponent, reportId: string, path: string): UiNode {
     const key = reportStateKey(reportId, path)
     const style = calloutStyle(component.tone)
-    const head: (UiNode | null)[] = [ui.icon(style.icon, { key: "icon", size: 14, color: style.color })]
+    const head: (UiNode | null)[] = [ui.icon(style.icon, { key: "icon", size: 14, color: style.color, shrink: false })]
     if (component.title) {
-      head.push(ui.text(component.title, { key: "title", size: 12, weight: "semibold", color: "text-strong" }))
+      head.push(
+        ui.text(component.title, {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+          shrink: true,
+          minW: 0,
+          help: component.title,
+        }),
+      )
     }
     return ui.box(
       {
         key,
         w: "full",
+        minW: 0,
         gap: 6,
         pad: 10,
         radius: 8,
@@ -3180,7 +3450,10 @@ export default plugin.defineWindow((ctx) => {
         border: style.border,
         borderWidth: 1,
       },
-      [ui.row({ key: "head", w: "full", align: "center", gap: 6 }, head), ui.markdown({ key: "text", source: component.text, size: "small" })],
+      [
+        ui.row({ key: "head", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, head),
+        ui.markdown({ key: "text", w: "full", minW: 0, shrink: true, source: component.text, size: "small" }),
+      ],
     )
   }
 
@@ -3204,6 +3477,8 @@ export default plugin.defineWindow((ctx) => {
       ui.tabs({
         key: "tabs",
         w: "full",
+        minW: 0,
+        shrink: true,
         items: component.tabs.map((tab) => ({ id: tab.id, label: tab.label })),
         value: activeId,
         size: "small",
@@ -3218,14 +3493,19 @@ export default plugin.defineWindow((ctx) => {
     if (active) {
       const body = renderReportComponents(view, active.components, reportId, `${path}/t${active.id}`, depth)
       if (body.length > 0) {
-        children.push(ui.col({ key: `tab-${active.id}`, w: "full", gap: 8 }, body))
+        children.push(ui.col({ key: `tab-${active.id}`, w: "full", minW: 0, gap: 8 }, body))
       } else {
         children.push(
-          ui.text("Nothing in this tab.", { key: `tab-empty-${active.id}`, size: 11, color: "text-muted" }),
+          ui.text("Nothing in this tab.", {
+            key: `tab-empty-${active.id}`,
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+          }),
         )
       }
     }
-    return ui.col({ key, w: "full", gap: 6 }, children)
+    return ui.col({ key, w: "full", minW: 0, gap: 6 }, children)
   }
 
   function renderReportDetails(
@@ -3244,6 +3524,8 @@ export default plugin.defineWindow((ctx) => {
       {
         key,
         w: "full",
+        minW: 0,
+        shrink: true,
         title: component.label,
         open,
         size: "small",
@@ -3253,7 +3535,7 @@ export default plugin.defineWindow((ctx) => {
           bump()
         }),
       },
-      body.length > 0 ? [ui.col({ key: "body", w: "full", gap: 8, pt: 4 }, body)] : [],
+      body.length > 0 ? [ui.col({ key: "body", w: "full", minW: 0, gap: 8, pt: 4 }, body)] : [],
     )
   }
 
@@ -3323,7 +3605,7 @@ export default plugin.defineWindow((ctx) => {
     const preview = report.components.slice(0, CHAT_PREVIEW_COMPONENTS)
     const remaining = report.components.length - preview.length
     const body: (UiNode | null)[] = [
-      ui.row({ key: "head", w: "full", align: "center", gap: 8 }, [
+      ui.row({ key: "head", w: "full", align: "center", gap: 8, wrap: true, minW: 0 }, [
         ui.icon("window-analytics", { key: "icon", size: 16, color: "accent", shrink: false }),
         ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
           ui.text(report.title, {
@@ -3332,6 +3614,8 @@ export default plugin.defineWindow((ctx) => {
             weight: "semibold",
             color: "text-strong",
             truncate: true,
+            shrink: true,
+            minW: 0,
             help: report.title,
           }),
           report.subtitle
@@ -3340,6 +3624,8 @@ export default plugin.defineWindow((ctx) => {
                 size: 11,
                 color: "text-weak",
                 truncate: true,
+                shrink: true,
+                minW: 0,
                 help: report.subtitle,
               })
             : null,
@@ -3350,22 +3636,33 @@ export default plugin.defineWindow((ctx) => {
           icon: "window-analytics",
           variant: "ghost-muted",
           size: "small",
+          shrink: true,
+          minW: 0,
           onPress: view.Handler(() => {
             openReportInPanel(sessionId, code)
           }),
         }),
       ]),
     ]
-    if (report.summary) body.push(ui.markdown({ key: "summary", source: report.summary, size: "small" }))
-    body.push(ui.col({ key: "components", w: "full", gap: 10 }, renderReportComponents(view, preview, id, "c", 0)))
+    if (report.summary) {
+      body.push(
+        ui.markdown({ key: "summary", w: "full", minW: 0, shrink: true, source: report.summary, size: "small" }),
+      )
+    }
+    body.push(
+      ui.col({ key: "components", w: "full", minW: 0, gap: 10 }, renderReportComponents(view, preview, id, "c", 0)),
+    )
     if (remaining > 0) {
       body.push(
-        ui.row({ key: "more", w: "full", align: "center", gap: 8 }, [
+        ui.row({ key: "more", w: "full", align: "center", gap: 8, wrap: true, minW: 0 }, [
           ui.text(`+${remaining} more section${remaining === 1 ? "" : "s"}`, {
             key: "hint",
             size: 11,
             color: "text-muted",
             grow: 1,
+            shrink: true,
+            minW: 0,
+            truncate: true,
           }),
           ui.button({
             key: "see-full",
@@ -3373,6 +3670,8 @@ export default plugin.defineWindow((ctx) => {
             icon: "arrow-right",
             variant: "neutral",
             size: "small",
+            shrink: true,
+            minW: 0,
             onPress: view.Handler(() => {
               openReportInPanel(sessionId, code)
             }),
@@ -3384,6 +3683,7 @@ export default plugin.defineWindow((ctx) => {
       {
         key: `report-card-${id}`,
         w: "full",
+        minW: 0,
         gap: 8,
         pad: 12,
         radius: 10,
@@ -3426,7 +3726,7 @@ export default plugin.defineWindow((ctx) => {
     const visible = (sessionId ? all.filter((item) => item.sessionId === sessionId) : all)
       .slice()
       .sort((a, b) => b.updatedAt - a.updatedAt)
-    const header = ui.row({ key: "head", w: "full", align: "center", gap: 8, px: 14, pt: 12, pb: 8 }, [
+    const header = ui.row({ key: "head", w: "full", align: "center", gap: 8, px: 14, pt: 12, pb: 8, wrap: true, minW: 0 }, [
       ui.box(
         {
           key: "brand",
@@ -3444,19 +3744,21 @@ export default plugin.defineWindow((ctx) => {
         [ui.icon("window-analytics", { key: "glyph", size: 17, color: "text-strong" })],
       ),
       ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
-        ui.text("Reports", { key: "title", size: 15, weight: "semibold", color: "text-strong" }),
+        ui.text("Reports", { key: "title", size: 15, weight: "semibold", color: "text-strong", shrink: true, minW: 0 }),
         ui.text(`Full reports from your bots${visible.length > 0 ? ` · ${visible.length}` : ""}`, {
           key: "sub",
           size: 11,
           color: "text-weak",
           truncate: true,
+          shrink: true,
+          minW: 0,
         }),
       ]),
     ])
     const body: (UiNode | null)[] = []
     if (visible.length === 0) {
       body.push(
-        ui.col({ key: "empty", w: "full", grow: 1, align: "center", justify: "center", gap: 6, pad: 24 }, [
+        ui.col({ key: "empty", w: "full", minW: 0, grow: 1, align: "center", justify: "center", gap: 6, pad: 24 }, [
           ui.icon("window-analytics", { key: "icon", size: 22, color: "icon-weaker" }),
           ui.text("No reports yet.", { key: "title", size: 13, weight: "semibold", color: "text-strong" }),
           ui.text("When a bot posts an `ovin-report` block in chat, open it here to see the full report.", {
@@ -3476,6 +3778,8 @@ export default plugin.defineWindow((ctx) => {
           ui.tabs({
             key: "picker",
             w: "full",
+            minW: 0,
+            shrink: true,
             items: visible.map((item) => ({ id: item.id, label: truncateReportLabel(item.title, 28) })),
             value: selected.id,
             size: "small",
@@ -3490,28 +3794,49 @@ export default plugin.defineWindow((ctx) => {
       }
       const report = selected.report
       const reportHead: (UiNode | null)[] = [
-        ui.text(report.title, { key: "title", size: 17, weight: "semibold", color: "text-strong", wrap: true }),
+        ui.text(report.title, {
+          key: "title",
+          size: 17,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+          shrink: true,
+          minW: 0,
+          help: report.title,
+        }),
       ]
       if (report.subtitle) {
-        reportHead.push(ui.text(report.subtitle, { key: "subtitle", size: 12, color: "text-weak", wrap: true }))
+        reportHead.push(
+          ui.text(report.subtitle, {
+            key: "subtitle",
+            size: 12,
+            color: "text-weak",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+            help: report.subtitle,
+          }),
+        )
       }
       if (report.summary) {
-        reportHead.push(ui.markdown({ key: "summary", source: report.summary, size: "small" }))
+        reportHead.push(
+          ui.markdown({ key: "summary", w: "full", minW: 0, shrink: true, source: report.summary, size: "small" }),
+        )
       }
       body.push(
-        ui.col({ key: "report", w: "full", gap: 10 }, [
-          ui.col({ key: "report-head", w: "full", gap: 2 }, reportHead),
+        ui.col({ key: "report", w: "full", minW: 0, gap: 10 }, [
+          ui.col({ key: "report-head", w: "full", minW: 0, gap: 2 }, reportHead),
           ui.col(
-            { key: "report-components", w: "full", gap: 12 },
+            { key: "report-components", w: "full", minW: 0, gap: 12 },
             renderReportComponents(view, report.components, selected.id, "c", 0),
           ),
         ]),
       )
     }
-    return ui.col({ key: "opencode-bot-reports-panel", w: "full", h: "full", fill: "bg-base", gap: 0 }, [
+    return ui.col({ key: "opencode-bot-reports-panel", w: "full", h: "full", minW: 0, fill: "bg-base", gap: 0 }, [
       header,
       ui.col(
-        { key: "body", w: "full", grow: 1, shrink: true, minH: 0, gap: 12, px: 14, pt: 4, pb: 14, scrollY: true },
+        { key: "body", w: "full", minW: 0, grow: 1, shrink: true, minH: 0, gap: 12, px: 14, pt: 4, pb: 14, scrollY: true },
         body,
       ),
     ])
@@ -3533,7 +3858,6 @@ export default plugin.defineWindow((ctx) => {
   function buildNewBotDialog(view: View, ready: ServerView[]): UiNode {
     const current = form
     const serverValue = ready.some((server) => server.key === current.server) ? current.server : ""
-    const modelText = editorText(modelEditor)
     const serverOptions = ready.map((server) => ({
       value: server.key,
       label: `${server.name} · ${server.isLocal ? "local" : server.label || "remote"}`,
@@ -3548,15 +3872,19 @@ export default plugin.defineWindow((ctx) => {
           size: 12,
           color: "text-weak",
           wrap: true,
+          shrink: true,
+          minW: 0,
         }),
       )
     }
     fields.push(
-      ui.col({ key: "field-server", w: "full", gap: 4 }, [
+      ui.col({ key: "field-server", w: "full", minW: 0, gap: 4 }, [
         ui.text("Server", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
         ui.select({
           key: "select",
           w: "full",
+          shrink: true,
+          minW: 0,
           label: "Server",
           value: serverValue || undefined,
           placeholder: ready.length === 0 ? "No ready servers" : "Select a server",
@@ -3576,11 +3904,13 @@ export default plugin.defineWindow((ctx) => {
       ]),
     )
     fields.push(
-      ui.col({ key: "field-name", w: "full", gap: 4 }, [
+      ui.col({ key: "field-name", w: "full", minW: 0, gap: 4 }, [
         ui.text("Name", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
         ui.field({
           key: "input",
           w: "full",
+          shrink: true,
+          minW: 0,
           editor: nameEditor,
           placeholder: "e.g. Ovin",
           disabled: current.submitting,
@@ -3599,63 +3929,79 @@ export default plugin.defineWindow((ctx) => {
         bump()
       }),
     )
+    const modelOptions: ModelOption[] = [{ value: DEFAULT_MODEL_VALUE, label: "Default model" }]
+    for (const option of current.models) modelOptions.push(option)
+    const modelPlaceholder = current.modelsLoading
+      ? "Loading models…"
+      : serverValue
+        ? "Select a model"
+        : "Select a server first"
     const modelNodes: (UiNode | null)[] = [
       ui.text("Model (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
-      ui.field({
-        key: "input",
+      ui.select({
+        key: "model-select",
         w: "full",
-        editor: modelEditor,
-        placeholder: "provider/model (blank uses the bot's default)",
-        mono: true,
-        disabled: current.submitting,
-        clearable: modelText.length > 0,
-        onSubmit: view.Handler(() => {
-          void submitNewBot()
+        shrink: true,
+        minW: 0,
+        label: "Model",
+        value: current.modelPick || DEFAULT_MODEL_VALUE,
+        placeholder: modelPlaceholder,
+        options: modelOptions,
+        disabled: current.submitting || current.modelsLoading || !serverValue,
+        onChange: view.Handler((event) => {
+          if (form.submitting) return
+          const value = typeof event.value === "string" ? event.value : ""
+          form.modelPick = value === DEFAULT_MODEL_VALUE ? "" : value
+          if (form.error) form.error = ""
+          changed.Fire()
         }),
       }),
     ]
     if (current.modelsLoading) {
       modelNodes.push(
-        ui.row({ key: "models-loading", align: "center", gap: 5 }, [
+        ui.row({ key: "models-loading", w: "full", align: "center", gap: 5, wrap: true, minW: 0 }, [
           ui.loader({ key: "loader", size: 11 }),
-          ui.text("Loading models from server…", { key: "text", size: 11, color: "text-muted" }),
+          ui.text("Loading models from server…", {
+            key: "text",
+            size: 11,
+            color: "text-muted",
+            shrink: true,
+            minW: 0,
+            wrap: true,
+          }),
         ]),
       )
-    } else if (current.models.length > 0) {
+    } else if (current.modelsError) {
       modelNodes.push(
-        ui.select({
-          key: "select",
-          w: "full",
-          label: "Pick a model",
-          value: current.modelPick || undefined,
-          placeholder: "Pick a model from this server",
-          options: current.models,
-          disabled: current.submitting,
-          onChange: view.Handler((event) => {
-            const value = typeof event.value === "string" ? event.value : ""
-            form.modelPick = value
-            if (value) {
-              try {
-                modelEditor.SetText(value)
-              } catch {}
-            }
-            changed.Fire()
-          }),
+        ui.text(current.modelsError, {
+          key: "models-error",
+          size: 11,
+          color: "text-muted",
+          wrap: true,
+          shrink: true,
+          minW: 0,
         }),
       )
-    } else if (current.modelsError) {
-      modelNodes.push(ui.text(current.modelsError, { key: "models-error", size: 11, color: "text-muted", wrap: true }))
     }
     modelNodes.push(
-      ui.text("Leave blank to use the bot's default model.", { key: "hint", size: 11, color: "text-muted" }),
+      ui.text("Default leaves the bot on its default model.", {
+        key: "hint",
+        size: 11,
+        color: "text-muted",
+        wrap: true,
+        shrink: true,
+        minW: 0,
+      }),
     )
-    fields.push(ui.col({ key: "field-model", w: "full", gap: 4 }, modelNodes))
+    fields.push(ui.col({ key: "field-model", w: "full", minW: 0, gap: 4 }, modelNodes))
     fields.push(
-      ui.col({ key: "field-system", w: "full", gap: 4 }, [
+      ui.col({ key: "field-system", w: "full", minW: 0, gap: 4 }, [
         ui.text("Persona / system prompt (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
         ui.field({
           key: "input",
           w: "full",
+          shrink: true,
+          minW: 0,
           editor: systemEditor,
           placeholder: "Describe how this bot should behave",
           multiline: true,
@@ -3665,21 +4011,33 @@ export default plugin.defineWindow((ctx) => {
       ]),
     )
     if (current.error) {
-      fields.push(ui.text(current.error, { key: "error", size: 12, color: "status-danger", wrap: true, role: "alert" }))
+      fields.push(
+        ui.text(current.error, {
+          key: "error",
+          size: 12,
+          color: "status-danger",
+          wrap: true,
+          shrink: true,
+          minW: 0,
+          role: "alert",
+        }),
+      )
     }
 
-    return ui.col({ key: "opencode-bot-new-dialog", w: "full", gap: 0, fill: "bg-base" }, [
+    return ui.col({ key: "opencode-bot-new-dialog", w: "full", minW: 0, gap: 0, fill: "bg-base" }, [
       ui.dialogHeader({
         key: "header",
         title: "New bot",
         description: "Create an opencode-bot on one of your connected servers.",
       }),
-      ui.col({ key: "form", w: "full", gap: 12, px: 16, pt: 4, pb: 8 }, fields),
-      ui.row({ key: "footer", w: "full", px: 16, py: 12, justify: "end", align: "center", gap: 8 }, [
+      ui.col({ key: "form", w: "full", minW: 0, gap: 12, px: 16, pt: 4, pb: 8 }, fields),
+      ui.row({ key: "footer", w: "full", minW: 0, px: 16, py: 12, justify: "end", align: "center", gap: 8, wrap: true, shrink: false }, [
         ui.button({
           key: "cancel",
           text: "Cancel",
           variant: "neutral",
+          shrink: true,
+          minW: 0,
           disabled: current.submitting,
           onPress: view.Handler(() => closeNewBotDialog()),
         }),
@@ -3688,6 +4046,8 @@ export default plugin.defineWindow((ctx) => {
           text: "Create bot",
           icon: "plus",
           variant: "primary",
+          shrink: true,
+          minW: 0,
           loading: current.submitting,
           disabled: !canSubmit,
           onPress: view.Handler(() => {
@@ -3711,7 +4071,6 @@ export default plugin.defineWindow((ctx) => {
       form.error,
       form.nameInvalid ? "1" : "0",
       String(nameEditor.Version()),
-      String(modelEditor.Version()),
       String(systemEditor.Version()),
       form.iconPick,
       form.modelPick,
@@ -3731,7 +4090,6 @@ export default plugin.defineWindow((ctx) => {
     const current = edit
     const server = servers.find((item) => item.key === current.server)
     const serverName = server ? server.name : "Unknown server"
-    const modelText = editorText(editModelEditor)
     const colorText = editorText(editColorEditor).trim()
     const colorValid = colorText.length > 0 && BOT_COLOR_RE.test(colorText)
     const canSubmit = current.botId.length > 0 && server !== undefined && !current.submitting
@@ -3744,32 +4102,55 @@ export default plugin.defineWindow((ctx) => {
           size: 12,
           color: "status-danger",
           wrap: true,
+          shrink: true,
+          minW: 0,
         }),
       )
     }
     fields.push(
-      ui.col({ key: "field-server", w: "full", gap: 4 }, [
+      ui.col({ key: "field-server", w: "full", minW: 0, gap: 4 }, [
         ui.text("Server", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
-        ui.row({ key: "server-row", w: "full", align: "center", gap: 6, wrap: true }, [
+        ui.row({ key: "server-row", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
           server
             ? ui.badge({
                 key: "server",
                 text: serverName,
                 variant: "subtle",
                 icon: server.isLocal ? "monitor" : "server",
+                help: serverName,
+                shrink: true,
+                minW: 0,
               })
-            : ui.text(serverName, { key: "server", size: 12, color: "text-weak" }),
-          server && server.label ? ui.badge({ key: "server-label", text: server.label, variant: "neutral" }) : null,
-          ui.text("The bot's server cannot be changed.", { key: "hint", size: 11, color: "text-muted" }),
+            : ui.text(serverName, {
+                key: "server",
+                size: 12,
+                color: "text-weak",
+                wrap: true,
+                shrink: true,
+                minW: 0,
+              }),
+          server && server.label
+            ? ui.badge({ key: "server-label", text: server.label, variant: "neutral", help: server.label, shrink: true, minW: 0 })
+            : null,
+          ui.text("The bot's server cannot be changed.", {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          }),
         ]),
       ]),
     )
     fields.push(
-      ui.col({ key: "field-name", w: "full", gap: 4 }, [
+      ui.col({ key: "field-name", w: "full", minW: 0, gap: 4 }, [
         ui.text("Name", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
         ui.field({
           key: "input",
           w: "full",
+          shrink: true,
+          minW: 0,
           editor: editNameEditor,
           placeholder: "e.g. Ovin",
           disabled: current.submitting,
@@ -3789,9 +4170,9 @@ export default plugin.defineWindow((ctx) => {
       }),
     )
     fields.push(
-      ui.col({ key: "field-color", w: "full", gap: 4 }, [
+      ui.col({ key: "field-color", w: "full", minW: 0, gap: 4 }, [
         ui.text("Color (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
-        ui.row({ key: "color-row", w: "full", align: "center", gap: 6 }, [
+        ui.row({ key: "color-row", w: "full", align: "center", gap: 6, minW: 0 }, [
           ui.box({
             key: "preview",
             w: 26,
@@ -3825,10 +4206,19 @@ export default plugin.defineWindow((ctx) => {
               size: 11,
               color: "status-danger",
               wrap: true,
+              shrink: true,
+              minW: 0,
             })
-          : ui.text("Leave blank for automatic color.", { key: "hint", size: 11, color: "text-muted" }),
+          : ui.text("Leave blank for automatic color.", {
+              key: "hint",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+              shrink: true,
+              minW: 0,
+            }),
         ui.row(
-          { key: "swatches", w: "full", align: "center", gap: 4, wrap: true },
+          { key: "swatches", w: "full", align: "center", gap: 4, wrap: true, minW: 0 },
           BOT_COLOR_SWATCHES.map((swatch) =>
             ui.box({
               key: `sw-${swatch}`,
@@ -3838,6 +4228,7 @@ export default plugin.defineWindow((ctx) => {
               fill: swatch as HexColor,
               border: colorText.toLowerCase() === swatch ? "text-strong" : "border-base",
               borderWidth: colorText.toLowerCase() === swatch ? 2 : 1,
+              shrink: false,
               cursor: "pointer",
               focusable: true,
               role: "button",
@@ -3849,64 +4240,81 @@ export default plugin.defineWindow((ctx) => {
         ),
       ]),
     )
+    const modelOptions: ModelOption[] = [{ value: DEFAULT_MODEL_VALUE, label: "Default model" }]
+    if (
+      current.modelPick &&
+      current.modelPick !== DEFAULT_MODEL_VALUE &&
+      !current.models.some((option) => option.value === current.modelPick)
+    ) {
+      modelOptions.push({ value: current.modelPick, label: current.modelPick })
+    }
+    for (const option of current.models) modelOptions.push(option)
     const modelNodes: (UiNode | null)[] = [
       ui.text("Model (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
-      ui.field({
-        key: "input",
+      ui.select({
+        key: "model-select",
         w: "full",
-        editor: editModelEditor,
-        placeholder: "provider/model (blank uses the default model)",
-        mono: true,
-        disabled: current.submitting,
-        clearable: modelText.length > 0,
-        onSubmit: view.Handler(() => {
-          void submitEditBot()
+        shrink: true,
+        minW: 0,
+        label: "Model",
+        value: current.modelPick || DEFAULT_MODEL_VALUE,
+        placeholder: current.modelsLoading ? "Loading models…" : "Select a model",
+        options: modelOptions,
+        disabled: current.submitting || current.modelsLoading,
+        onChange: view.Handler((event) => {
+          if (edit.submitting) return
+          const value = typeof event.value === "string" ? event.value : ""
+          edit.modelPick = value === DEFAULT_MODEL_VALUE ? "" : value
+          if (edit.error) edit.error = ""
+          changed.Fire()
         }),
       }),
     ]
     if (current.modelsLoading) {
       modelNodes.push(
-        ui.row({ key: "models-loading", align: "center", gap: 5 }, [
+        ui.row({ key: "models-loading", w: "full", align: "center", gap: 5, wrap: true, minW: 0 }, [
           ui.loader({ key: "loader", size: 11 }),
-          ui.text("Loading models from server…", { key: "text", size: 11, color: "text-muted" }),
+          ui.text("Loading models from server…", {
+            key: "text",
+            size: 11,
+            color: "text-muted",
+            shrink: true,
+            minW: 0,
+            wrap: true,
+          }),
         ]),
       )
-    } else if (current.models.length > 0) {
+    } else if (current.modelsError) {
       modelNodes.push(
-        ui.select({
-          key: "select",
-          w: "full",
-          label: "Pick a model",
-          value: current.modelPick || undefined,
-          placeholder: "Pick a model from this server",
-          options: current.models,
-          disabled: current.submitting,
-          onChange: view.Handler((event) => {
-            if (edit.submitting) return
-            const value = typeof event.value === "string" ? event.value : ""
-            edit.modelPick = value
-            if (value) {
-              try {
-                editModelEditor.SetText(value)
-              } catch {}
-            }
-            changed.Fire()
-          }),
+        ui.text(current.modelsError, {
+          key: "models-error",
+          size: 11,
+          color: "text-muted",
+          wrap: true,
+          shrink: true,
+          minW: 0,
         }),
       )
-    } else if (current.modelsError) {
-      modelNodes.push(ui.text(current.modelsError, { key: "models-error", size: 11, color: "text-muted", wrap: true }))
     }
     modelNodes.push(
-      ui.text("Leave blank to clear the model and use the default.", { key: "hint", size: 11, color: "text-muted" }),
+      ui.text("Default model clears the bot's model and uses the server default.", {
+        key: "hint",
+        size: 11,
+        color: "text-muted",
+        wrap: true,
+        shrink: true,
+        minW: 0,
+      }),
     )
-    fields.push(ui.col({ key: "field-model", w: "full", gap: 4 }, modelNodes))
+    fields.push(ui.col({ key: "field-model", w: "full", minW: 0, gap: 4 }, modelNodes))
     fields.push(
-      ui.col({ key: "field-system", w: "full", gap: 4 }, [
+      ui.col({ key: "field-system", w: "full", minW: 0, gap: 4 }, [
         ui.text("Persona / system prompt (optional)", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
         ui.field({
           key: "input",
           w: "full",
+          shrink: true,
+          minW: 0,
           editor: editSystemEditor,
           placeholder: "Describe how this bot should behave",
           multiline: true,
@@ -3916,21 +4324,33 @@ export default plugin.defineWindow((ctx) => {
       ]),
     )
     if (current.error) {
-      fields.push(ui.text(current.error, { key: "error", size: 12, color: "status-danger", wrap: true, role: "alert" }))
+      fields.push(
+        ui.text(current.error, {
+          key: "error",
+          size: 12,
+          color: "status-danger",
+          wrap: true,
+          shrink: true,
+          minW: 0,
+          role: "alert",
+        }),
+      )
     }
 
-    return ui.col({ key: "opencode-bot-edit-dialog", w: "full", gap: 0, fill: "bg-base" }, [
+    return ui.col({ key: "opencode-bot-edit-dialog", w: "full", minW: 0, gap: 0, fill: "bg-base" }, [
       ui.dialogHeader({
         key: "header",
         title: "Edit bot",
         description: `Editing ${current.botName || "this bot"} on ${serverName}.`,
       }),
-      ui.col({ key: "form", w: "full", gap: 12, px: 16, pt: 4, pb: 8 }, fields),
-      ui.row({ key: "footer", w: "full", px: 16, py: 12, justify: "end", align: "center", gap: 8 }, [
+      ui.col({ key: "form", w: "full", minW: 0, gap: 12, px: 16, pt: 4, pb: 8 }, fields),
+      ui.row({ key: "footer", w: "full", minW: 0, px: 16, py: 12, justify: "end", align: "center", gap: 8, wrap: true, shrink: false }, [
         ui.button({
           key: "cancel",
           text: "Cancel",
           variant: "neutral",
+          shrink: true,
+          minW: 0,
           disabled: current.submitting,
           onPress: view.Handler(() => closeEditBotDialog()),
         }),
@@ -3939,6 +4359,8 @@ export default plugin.defineWindow((ctx) => {
           text: "Save changes",
           icon: "circle-check",
           variant: "primary",
+          shrink: true,
+          minW: 0,
           loading: current.submitting,
           disabled: !canSubmit,
           onPress: view.Handler(() => {
@@ -3964,7 +4386,6 @@ export default plugin.defineWindow((ctx) => {
       edit.nameInvalid ? "1" : "0",
       edit.colorInvalid ? "1" : "0",
       String(editNameEditor.Version()),
-      String(editModelEditor.Version()),
       String(editSystemEditor.Version()),
       String(editColorEditor.Version()),
       edit.iconPick,
@@ -4010,14 +4431,6 @@ export default plugin.defineWindow((ctx) => {
     }),
   )
   track(
-    modelEditor.Changed.Connect(() => {
-      const text = editorText(modelEditor).trim()
-      if (form.modelPick && text !== form.modelPick) form.modelPick = ""
-      if (form.error) form.error = ""
-      bump()
-    }),
-  )
-  track(
     systemEditor.Changed.Connect(() => {
       if (form.error) form.error = ""
       bump()
@@ -4026,14 +4439,6 @@ export default plugin.defineWindow((ctx) => {
   track(
     editNameEditor.Changed.Connect(() => {
       if (edit.nameInvalid && editorText(editNameEditor).trim().length > 0) edit.nameInvalid = false
-      if (edit.error) edit.error = ""
-      bump()
-    }),
-  )
-  track(
-    editModelEditor.Changed.Connect(() => {
-      const text = editorText(editModelEditor).trim()
-      if (edit.modelPick && text !== edit.modelPick) edit.modelPick = ""
       if (edit.error) edit.error = ""
       bump()
     }),
@@ -4059,6 +4464,19 @@ export default plugin.defineWindow((ctx) => {
   )
 
   track(Servers.Changed.Connect(() => onServersChanged()))
+  try {
+    if (Models && Models.Changed) {
+      track(
+        Models.Changed.Connect(() => {
+          if (disposed) return
+          const current = currentServerKey(snapshotServers())
+          if (!current) return
+          if (form.server === current) fetchModels(current)
+          if (edit.server === current) fetchEditModels(current)
+        }),
+      )
+    }
+  } catch {}
   try {
     track(reportsStore.Changed.Connect(() => bump()))
   } catch {}

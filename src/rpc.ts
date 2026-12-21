@@ -420,7 +420,7 @@ export const BotRpc = Rpc.define({
       },
     },
 
-    /** Create a bot (own persistent chat session, identity and memory); `icon` is one of ovin, spark, bolt, code, leaf, orbit, shield, wrench. */
+    /** Create a bot (own persistent chat session, identity and memory); `icon` is one of ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code. */
     createBot: {
       input: {
         type: "object",

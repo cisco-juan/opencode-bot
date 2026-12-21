@@ -919,15 +919,17 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
   const cleared = (await rpc.updateBot({ id: workId, model: null })) as { bot: { model: unknown } };
   assert.equal(cleared.bot.model, null);
   // updateBot icon: set, change, null clears; invalid values reject.
-  const iconChanged = (await rpc.updateBot({ id: workId, icon: "bolt" })) as { bot: { icon: unknown } };
-  assert.equal(iconChanged.bot.icon, "bolt");
+  const iconChanged = (await rpc.updateBot({ id: workId, icon: "bird-bolt" })) as { bot: { icon: unknown } };
+  assert.equal(iconChanged.bot.icon, "bird-bolt");
+  const iconChanged2 = (await rpc.updateBot({ id: workId, icon: "bolt" })) as { bot: { icon: unknown } };
+  assert.equal(iconChanged2.bot.icon, "bolt");
   const iconKept = (await rpc.updateBot({ id: workId, name: "Ops" })) as { bot: { icon: unknown } };
   assert.equal(iconKept.bot.icon, "bolt");
   const iconCleared = (await rpc.updateBot({ id: workId, icon: null })) as { bot: { icon: unknown } };
   assert.equal(iconCleared.bot.icon, null);
   await assert.rejects(
     () => rpc.updateBot({ id: workId, icon: "rocket" }),
-    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code\./,
   );
   assert.deepEqual(await rpc.updateBot({ id: "missing", name: "X" }), { bot: null });
 
@@ -1011,7 +1013,7 @@ test("RPC handlers cover the v0.2 bot lifecycle and chat flow", async (t) => {
   await assert.rejects(() => rpc.createBot({ name: "  " }), /Bot name cannot be empty/);
   await assert.rejects(
     () => rpc.createBot({ name: "Bad", icon: "rocket" }),
-    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench\./,
+    /Invalid icon "rocket"\. Use one of: ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code\./,
   );
   await assert.rejects(() => rpc.submitTask({ goal: "" }), /Task goal cannot be empty/);
 });

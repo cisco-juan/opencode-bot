@@ -4,7 +4,7 @@
  * and shared between plugin instances (storage is server-wide).
  */
 
-/** Avatar glyph names a bot can pick; `null`/unset lets the GUI pick its default (mascot) icon. */
+/** Avatar glyph names a bot can pick; `null`/unset lets the GUI pick its default (mascot) icon (the bird mark). */
 export const BOT_ICON_NAMES = [
   "ovin",
   "spark",
@@ -14,6 +14,10 @@ export const BOT_ICON_NAMES = [
   "orbit",
   "shield",
   "wrench",
+  "bird",
+  "bird-spark",
+  "bird-bolt",
+  "bird-code",
 ] as const;
 
 export type BotIconName = (typeof BOT_ICON_NAMES)[number];
@@ -71,7 +75,7 @@ export type BotRecord = {
   model: string | null;
   system: string | null;
   color: string | null;
-  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot) icon. */
+  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot bird) icon. */
   icon: string | null;
   sessionID: string | null;
   createdAt: number;
@@ -93,7 +97,7 @@ export type BotInfo = {
   model: string | null;
   system: string | null;
   color: string | null;
-  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot) icon. */
+  /** One of `BOT_ICON_NAMES`, or null/automatic for the GUI's default (mascot bird) icon. */
   icon: string | null;
   sessionID: string | null;
   createdAt: number;

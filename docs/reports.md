@@ -6,6 +6,17 @@ collapsible sections instead of a wall of text. The wire format is one fenced
 code block whose language is `ovin-report` and whose body is a single JSON
 object:
 
+> **Status on current Desktop stable:** Desktop 2.6.4–2.6.6 (and the `v2.6.7`
+> release tag) never invoke plugin `AddCodeBlock` renderers for custom fence
+> languages — upstream issue **#74182**, fixed on dev by **PR #74193** and not
+> yet in any released or tagged build. In chat an `ovin-report` block therefore
+> shows as highlighted code, not an inline card. The block's hover **Open
+> report in panel** action (`AddCodeBlockAction`), the **Reports** panel and
+> **Bots: Open reports** work today. For in-chat visuals use native `ui`
+> outlines ([`rune-ui.md`](rune-ui.md)); reserve `ovin-report` for full reports
+> shown in the Reports panel. The protocol and renderer below stay the contract
+> and render inline once Desktop ships PR #74193.
+
 ````markdown
 ```ovin-report
 { "version": 1, "title": "Weekly build health", "components": [{ "type": "callout", "text": "Pass rate is 96%." }] }
@@ -17,10 +28,11 @@ object:
 - **Data only.** The JSON never contains HTML, JavaScript, CSS, or URLs. The
   renderer interprets only the fields documented below; any unknown key or
   component type is ignored.
-- **Self-explanatory fallback.** Clients without the renderer (CLI, TUI, older
-  Desktop) show the raw JSON fence, so keep `title`, `summary` and field names
-  readable on their own. Render errors are the exception: they show a visible
-  diagnostic instead of silently falling back (see below).
+- **Self-explanatory fallback.** Clients that do not invoke the custom renderer
+  (CLI, TUI, current Desktop stable before PR #74193, older Desktop) show the
+  raw JSON fence, so keep `title`, `summary` and field names readable on their
+  own. Render errors are the exception: in builds that run the renderer they
+  show a visible diagnostic instead of silently falling back (see below).
 
 This document is the contract shared by the bot prompt (`src/bot/prompt.ts`)
 and the Desktop GUI renderer + `Reports` panel (`gui/init.ts`).
@@ -241,8 +253,9 @@ header text instead of a `title`.
 
 The chat renderer is registered with
 `ctx.AddCodeBlock({ id: "ovin-report", languages: ["ovin-report"], render })`.
-It parses `props.code` with the data-only parser and returns `null` when the
-block is incomplete or invalid — invalid JSON, wrong `version`, missing/empty
+When the host invokes it (Desktop builds with PR #74193; see the status note
+above), it parses `props.code` with the data-only parser and returns `null` when
+the block is incomplete or invalid — invalid JSON, wrong `version`, missing/empty
 `title`, or no valid `components` — so the host keeps showing the raw
 highlighted code while the reply streams. As soon as the complete JSON is
 present, the card renders even if trailing prose is still streaming. It never
@@ -369,10 +382,12 @@ Implemented in `gui/init.ts` on the Desktop plugin contract 1.22:
   types** (`CodeBlockSpec` renderers, `ui.table`, `ui.tabs`, `ui.collapsible`,
   `ui.progressBar`, `ui.markdown`). Host `ui.chart` is intentionally not used
   for now, for compatibility.
-- **Graceful fallback**: CLI, TUI and older Desktop clients render the fenced
-  JSON block as highlighted code. Reports are written to be readable that way.
-  In Desktop, render failures surface as visible diagnostics (see Interaction
-  plan), and charts are always drawn with native primitive bars.
+- **Graceful fallback**: CLI, TUI, current Desktop stable (custom
+  `AddCodeBlock` renderers are not invoked until PR #74193 ships) and older
+  Desktop clients render the fenced JSON block as highlighted code. Reports are
+  written to be readable that way. In Desktop builds that invoke the renderer,
+  render failures surface as visible diagnostics (see Interaction plan), and
+  charts are always drawn with native primitive bars.
 - **No external dependencies**: the protocol is plain JSON; parsing, sorting
   and validation use only built-in JS features.
 - **Verification**: `gui/init.ts` is typechecked against Desktop 2.6.6 GUI
