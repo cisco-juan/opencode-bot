@@ -938,6 +938,784 @@ function truncateReportLabel(value: string, max: number): string {
   return `${value.slice(0, Math.max(1, max - 1))}…`
 }
 
+// Vault (Phase 1) -------------------------------------------------------------------------------
+// Secure credentials for bots. Only credential metadata and audit records live in Desktop `Store`
+// (never secrets). Secret values live exclusively in the OS keyring through `Secrets`, are entered
+// through masked fields, and are only read on the Desktop side to inject auth into an approved
+// HTTP/HTTPS request executed with `Http.FetchAsync`. Metadata stored here is defensively rebuilt
+// from allowlisted fields so nothing secret can ever be persisted through this module.
+
+const VAULT_PANEL = "vault"
+const VAULT_DIALOG = "opencode-bot.vault"
+const VAULT_STORE_KEY = "opencode-bot.vault"
+const VAULT_PENDING_KEY = "opencode-bot.vault.pending"
+const VAULT_CREDENTIAL_DIALOG = "opencode-bot.vault.credential"
+const VAULT_REQUEST_DIALOG = "opencode-bot.vault.request"
+const VAULT_SLOT_REQUEST = "opencode-bot.vault-request"
+const VAULT_SLOT_BANNER = "opencode-bot.vault-banner"
+const VAULT_NEW_CREDENTIAL = "__new__"
+const VAULT_SECRET_MAX_BYTES = 2560
+const VAULT_AUDIT_MAX = 100
+const VAULT_MAX_CREDENTIALS = 200
+const VAULT_MAX_PENDING = 20
+const VAULT_MAX_ORIGINS = 50
+const VAULT_MAX_LABEL = 80
+const VAULT_MAX_USERNAME = 120
+const VAULT_MAX_HEADER_NAME = 64
+const VAULT_MAX_HEADERS = 20
+const VAULT_MAX_HEADER_VALUE = 1024
+const VAULT_MAX_URL = 4096
+const VAULT_MAX_BODY = 100000
+const VAULT_MAX_PURPOSE = 500
+const VAULT_MAX_AUDIT_PURPOSE = 300
+const VAULT_MAX_PATH = 500
+const VAULT_MAX_BOT_ID = 120
+const VAULT_PREVIEW_MAX = 2000
+const VAULT_MAX_RESPONSE_TEXT = 20000
+const VAULT_MAX_AUDIT_ERROR = 300
+const VAULT_REQUEST_TIMEOUT_S = 30
+const VAULT_METHODS: HttpMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+const VAULT_FORBIDDEN_HEADERS: string[] = [
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "host",
+  "content-length",
+  "connection",
+  "transfer-encoding",
+  "upgrade",
+  "te",
+  "trailer",
+  "keep-alive",
+  "expect",
+  "set-cookie",
+]
+const VAULT_HOST_RE =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
+const VAULT_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const VAULT_CREDENTIAL_ID_RE = /^[A-Za-z0-9._-]{1,96}$/
+
+function isVaultCredentialId(value: unknown): value is string {
+  if (typeof value !== "string" || !VAULT_CREDENTIAL_ID_RE.test(value)) return false
+  const lower = value.toLowerCase()
+  return (
+    lower !== "__proto__" &&
+    lower !== "constructor" &&
+    lower !== "prototype" &&
+    lower !== "__new__"
+  )
+}
+
+type VaultCredentialKind = "bearer" | "basic" | "header"
+type VaultAuditAction = "create" | "update" | "delete" | "use" | "deny" | "error"
+
+interface VaultCredential {
+  id: string
+  label: string
+  kind: VaultCredentialKind
+  origins: string[]
+  username?: string
+  headerName?: string
+  createdAt: number
+  updatedAt: number
+  lastUsedAt?: number
+}
+
+interface VaultAuditEntry {
+  at: number
+  action: VaultAuditAction
+  credentialId?: string
+  label?: string
+  host?: string
+  path?: string
+  purpose?: string
+  botId?: string
+  method?: string
+  status?: number
+  ok?: boolean
+  sessionId?: string
+  requestId?: string
+  error?: string
+}
+
+interface VaultState {
+  credentials: VaultCredential[]
+  audit: VaultAuditEntry[]
+}
+
+interface VaultPending {
+  requestId: string
+  serverId: string
+  directory: string
+  sessionID: string
+  botId?: string
+  method: HttpMethod
+  url: string
+  headers?: Record<string, string>
+  body?: string
+  purpose: string
+  credential?: string
+  expiresAt: number
+  receivedAt: number
+}
+
+interface VaultCredentialForm {
+  attempt: number
+  mode: "create" | "edit"
+  credentialId: string
+  kind: VaultCredentialKind
+  submitting: boolean
+  error: string
+  labelInvalid: boolean
+  originsInvalid: boolean
+  userInvalid: boolean
+  headerInvalid: boolean
+  secretInvalid: boolean
+}
+
+interface VaultRequestForm {
+  attempt: number
+  requestId: string
+  choice: string
+  kind: VaultCredentialKind
+  submitting: boolean
+  action: "" | "approve" | "deny"
+  error: string
+  labelInvalid: boolean
+  originsInvalid: boolean
+  userInvalid: boolean
+  headerInvalid: boolean
+  secretInvalid: boolean
+}
+
+interface VaultCredentialDraft {
+  label: string
+  kind: VaultCredentialKind
+  origins: string[]
+  username?: string
+  headerName?: string
+}
+
+type VaultSaveResult = { ok: true; credential: VaultCredential } | { ok: false; error: string }
+
+interface VaultExecutionResult {
+  ok: boolean
+  status: number
+  bodyText: string
+  error: string
+}
+
+interface VaultParsedUrl {
+  protocol: "http:" | "https:"
+  hostname: string
+  origin: string
+  pathname: string
+  path: string
+}
+
+function vaultKindLabel(kind: VaultCredentialKind): string {
+  if (kind === "basic") return "Username & password"
+  if (kind === "header") return "Header"
+  return "Bearer"
+}
+
+function vaultUtf8Bytes(text: string): number[] {
+  const bytes: number[] = []
+  for (let index = 0; index < text.length; index += 1) {
+    let code = text.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00)
+        index += 1
+      } else {
+        code = 0xfffd
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd
+    }
+    if (code < 0x80) {
+      bytes.push(code)
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f))
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      )
+    }
+  }
+  return bytes
+}
+
+function utf8ByteLength(text: string): number {
+  return vaultUtf8Bytes(text).length
+}
+
+function vaultBase64Encode(text: string): string {
+  const bytes = vaultUtf8Bytes(text)
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let output = ""
+  for (let index = 0; index < bytes.length; index += 3) {
+    const first = bytes[index]
+    const second = index + 1 < bytes.length ? bytes[index + 1] : 0
+    const third = index + 2 < bytes.length ? bytes[index + 2] : 0
+    const chunk = (first << 16) | (second << 8) | third
+    output += alphabet.charAt((chunk >>> 18) & 63)
+    output += alphabet.charAt((chunk >>> 12) & 63)
+    output += index + 1 < bytes.length ? alphabet.charAt((chunk >>> 6) & 63) : "="
+    output += index + 2 < bytes.length ? alphabet.charAt(chunk & 63) : "="
+  }
+  return output
+}
+
+function isForbiddenVaultHeader(lowerName: string): boolean {
+  if (
+    lowerName === "__proto__" ||
+    lowerName === "prototype" ||
+    lowerName === "constructor"
+  ) {
+    return true
+  }
+  return VAULT_FORBIDDEN_HEADERS.indexOf(lowerName) >= 0
+}
+
+function normalizeVaultHeaderName(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const name = value.trim()
+  if (!name || name.length > VAULT_MAX_HEADER_NAME) return null
+  if (!VAULT_HEADER_NAME_RE.test(name)) return null
+  if (isForbiddenVaultHeader(name.toLowerCase())) return null
+  return name
+}
+
+function normalizeVaultHost(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const host = value.trim().toLowerCase()
+  if (!host || host.length > 253) return null
+  if (!VAULT_HOST_RE.test(host)) return null
+  return host
+}
+
+function buildVaultOrigin(protocol: string, hostname: string, portText: string): string | null {
+  const scheme = protocol.toLowerCase() === "https:" ? "https:" : protocol.toLowerCase() === "http:" ? "http:" : null
+  if (!scheme) return null
+  const host = hostname.toLowerCase()
+  if (!host || host.length > 253 || !VAULT_HOST_RE.test(host)) return null
+  let port = ""
+  if (typeof portText === "string" && portText.length > 0) {
+    if (!/^\d{1,5}$/.test(portText)) return null
+    const portNumber = Number(portText)
+    if (!Number.isFinite(portNumber) || portNumber < 1 || portNumber > 65535) return null
+    const defaultPort = scheme === "https:" ? 443 : 80
+    if (portNumber !== defaultPort) port = `:${portNumber}`
+  }
+  return `${scheme}//${host}${port}`
+}
+
+function normalizeVaultOrigin(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const text = value.trim()
+  if (!text || text.length > 320) return null
+  if (/[\u0000-\u001f\u007f]/.test(text) || text.indexOf("\\") >= 0) return null
+  const scheme = /^(https?):\/\//i.exec(text)
+  if (!scheme) return null
+  const rest = text.slice(scheme[0].length)
+  if (!rest || /[/?#@\[\]\s]/.test(rest)) return null
+  const colon = rest.indexOf(":")
+  let hostPart = rest
+  let portPart = ""
+  if (colon >= 0) {
+    if (rest.indexOf(":", colon + 1) >= 0) return null
+    hostPart = rest.slice(0, colon)
+    portPart = rest.slice(colon + 1)
+    if (!/^\d{1,5}$/.test(portPart)) return null
+    const portNumber = Number(portPart)
+    if (!Number.isFinite(portNumber) || portNumber < 1 || portNumber > 65535) return null
+    portPart = String(portNumber)
+  }
+  const hostname = normalizeVaultHost(hostPart)
+  if (!hostname) return null
+  const protocol = scheme[1].toLowerCase() === "https" ? "https:" : "http:"
+  return buildVaultOrigin(protocol, hostname, portPart)
+}
+
+function parseVaultOriginsInput(raw: unknown): { origins: string[]; error: string } {
+  const source = typeof raw === "string" ? raw : ""
+  const tokens = source.split(",")
+  const origins: string[] = []
+  const invalid: string[] = []
+  for (const token of tokens) {
+    const trimmed = token.trim()
+    if (!trimmed) continue
+    if (origins.length >= VAULT_MAX_ORIGINS) {
+      return { origins: [], error: `Use at most ${VAULT_MAX_ORIGINS} allowed origins.` }
+    }
+    const origin = normalizeVaultOrigin(trimmed)
+    if (!origin) {
+      if (invalid.length < 3) invalid.push(trimmed.length > 50 ? `${trimmed.slice(0, 49)}…` : trimmed)
+      continue
+    }
+    if (origins.indexOf(origin) >= 0) continue
+    origins.push(origin)
+  }
+  if (invalid.length > 0) {
+    return {
+      origins: [],
+      error: `Use exact origins only (http:// or https://, with optional port; no paths, queries, wildcards or credentials): ${invalid.join(", ")}`,
+    }
+  }
+  if (origins.length === 0) return { origins: [], error: "Enter at least one allowed origin." }
+  return { origins, error: "" }
+}
+
+function normalizeVaultMethod(value: unknown): HttpMethod | null {
+  if (typeof value !== "string") return null
+  const method = value.trim().toUpperCase()
+  for (const allowed of VAULT_METHODS) {
+    if (allowed === method) return allowed
+  }
+  return null
+}
+
+function parseVaultUrl(raw: unknown): VaultParsedUrl | null {
+  if (typeof raw !== "string") return null
+  const text = raw.trim()
+  if (!text || text.length > VAULT_MAX_URL) return null
+  if (/[\u0000-\u001f\u007f]/.test(text)) return null
+  if (text.indexOf("\\") >= 0) return null
+  const scheme = /^(https?):\/\//i.exec(text)
+  if (!scheme) return null
+  const afterScheme = text.slice(scheme[0].length)
+  const authorityEnd = afterScheme.search(/[/?#]/)
+  const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd)
+  if (!authority || authority.indexOf("@") >= 0) return null
+  const UrlCtor = (globalThis as any).URL
+  if (typeof UrlCtor === "function") {
+    try {
+      const parsed = new UrlCtor(text)
+      const protocol = String(parsed.protocol || "").toLowerCase()
+      if (protocol !== "http:" && protocol !== "https:") return null
+      const username = typeof parsed.username === "string" ? parsed.username : ""
+      const password = typeof parsed.password === "string" ? parsed.password : ""
+      if (username || password) return null
+      const hostname = String(parsed.hostname || "").toLowerCase()
+      if (!hostname || hostname.length > 253) return null
+      if (!VAULT_HOST_RE.test(hostname)) return null
+      const port = typeof parsed.port === "string" ? parsed.port : ""
+      const origin = buildVaultOrigin(protocol, hostname, port)
+      if (!origin) return null
+      const pathname = typeof parsed.pathname === "string" && parsed.pathname ? parsed.pathname : "/"
+      const search = typeof parsed.search === "string" ? parsed.search : ""
+      const hash = typeof parsed.hash === "string" ? parsed.hash : ""
+      return {
+        protocol: protocol as "http:" | "https:",
+        hostname,
+        origin,
+        pathname,
+        path: `${pathname}${search}${hash}`,
+      }
+    } catch {
+      return null
+    }
+  }
+  let host = authority
+  let portText = ""
+  if (host.startsWith("[")) return null
+  const colon = host.lastIndexOf(":")
+  if (colon >= 0) {
+    portText = host.slice(colon + 1)
+    if (!/^\d{1,5}$/.test(portText)) return null
+    const port = Number(portText)
+    if (!Number.isFinite(port) || port < 1 || port > 65535) return null
+    portText = String(port)
+    host = host.slice(0, colon)
+  }
+  const hostname = host.toLowerCase()
+  if (!hostname || hostname.length > 253 || !VAULT_HOST_RE.test(hostname)) return null
+  const protocol: "http:" | "https:" = scheme[1].toLowerCase() === "https" ? "https:" : "http:"
+  const origin = buildVaultOrigin(protocol, hostname, portText)
+  if (!origin) return null
+  const rest = text.slice(scheme[0].length + authority.length)
+  const path = rest && rest.length > 0 ? rest : "/"
+  const pathname = path.indexOf("/") === 0 ? path.split(/[?#]/, 1)[0] || "/" : "/"
+  return {
+    protocol,
+    hostname,
+    origin,
+    pathname,
+    path,
+  }
+}
+
+function sanitizeVaultRequestHeaders(raw: unknown): Record<string, string> | null {
+  if (raw === undefined || raw === null) return {}
+  if (!isRecord(raw)) return null
+  const headers: Record<string, string> = {}
+  const seenLower: string[] = []
+  let count = 0
+  for (const name of Object.keys(raw)) {
+    if (count >= VAULT_MAX_HEADERS) break
+    if (typeof name !== "string" || !name || name.length > VAULT_MAX_HEADER_NAME) continue
+    if (!VAULT_HEADER_NAME_RE.test(name)) continue
+    const lower = name.toLowerCase()
+    if (isForbiddenVaultHeader(lower) || seenLower.indexOf(lower) >= 0) continue
+    const value = raw[name]
+    if (typeof value !== "string") continue
+    if (value.length > VAULT_MAX_HEADER_VALUE || /[\r\n\0]/.test(value)) continue
+    seenLower.push(lower)
+    headers[name] = value
+    count += 1
+  }
+  return headers
+}
+
+function deleteVaultHeaderCaseInsensitive(headers: Record<string, string>, lowerName: string): void {
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === lowerName) delete headers[name]
+  }
+}
+
+function vaultOriginForUrl(url: string): string {
+  const parsed = parseVaultUrl(url)
+  return parsed ? parsed.origin : ""
+}
+
+function isVaultOriginAllowed(credential: VaultCredential, origin: string): boolean {
+  const value = typeof origin === "string" ? origin.toLowerCase() : ""
+  if (!value) return false
+  for (const allowed of credential.origins) {
+    if (allowed.toLowerCase() === value) return true
+  }
+  return false
+}
+
+function vaultSecretTokens(secret: string, credential?: VaultCredential | null): string[] {
+  const tokens: string[] = []
+  const add = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return
+    if (tokens.indexOf(value) < 0) tokens.push(value)
+  }
+  add(secret)
+  if (secret) {
+    add(`Bearer ${secret}`)
+    add(`bearer ${secret}`)
+    if (credential && credential.kind === "basic") {
+      const user = typeof credential.username === "string" ? credential.username : ""
+      const token = vaultBase64Encode(`${user}:${secret}`)
+      if (token.length > 0) {
+        add(token)
+        add(`Basic ${token}`)
+        add(`basic ${token}`)
+        add(`BASIC ${token}`)
+      }
+    }
+  }
+  tokens.sort((a, b) => b.length - a.length)
+  return tokens
+}
+
+function redactVaultText(text: unknown, secret: string, credential?: VaultCredential | null): string {
+  if (typeof text !== "string" || text.length === 0) return ""
+  let output = text
+  if (typeof secret === "string" && secret.length > 0) {
+    for (const token of vaultSecretTokens(secret, credential)) {
+      if (!token) continue
+      output = output.split(token).join("[redacted]")
+    }
+  }
+  return output
+}
+
+function formatVaultRelativeTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "Never"
+  const diff = Math.max(0, Date.now() - ms)
+  if (diff < 60_000) return "just now"
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d ago`
+  try {
+    return new Date(ms).toLocaleDateString()
+  } catch {
+    return "earlier"
+  }
+}
+
+function formatVaultTimeLeft(expiresAt: number, now: number = Date.now()): string {
+  const remaining = expiresAt - now
+  if (!Number.isFinite(remaining) || remaining <= 0) return "Expired"
+  const seconds = Math.ceil(remaining / 1000)
+  if (seconds < 60) return `${seconds}s left`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return rest > 0 ? `${minutes}m ${rest}s left` : `${minutes}m left`
+}
+
+function shortVaultSession(sessionID: string): string {
+  const value = typeof sessionID === "string" ? sessionID.trim() : ""
+  if (value.length <= 12) return value
+  return `${value.slice(0, 8)}…`
+}
+
+function boundedVaultPreview(text: string, max: number = VAULT_PREVIEW_MAX): string {
+  if (typeof text !== "string" || text.length === 0) return ""
+  if (text.length <= max) return text
+  return `${text.slice(0, Math.max(1, max - 1))}…`
+}
+
+function isVaultAuditAction(value: unknown): value is VaultAuditAction {
+  return (
+    value === "create" ||
+    value === "update" ||
+    value === "delete" ||
+    value === "use" ||
+    value === "deny" ||
+    value === "error"
+  )
+}
+
+function normalizeStoredVaultCredential(raw: unknown): VaultCredential | null {
+  if (!isRecord(raw)) return null
+  const id = typeof raw.id === "string" ? raw.id : ""
+  if (!isVaultCredentialId(id)) return null
+  const label = typeof raw.label === "string" ? raw.label.trim() : ""
+  if (!label || label.length > VAULT_MAX_LABEL) return null
+  const kind: VaultCredentialKind | null =
+    raw.kind === "bearer" || raw.kind === "basic" || raw.kind === "header" ? raw.kind : null
+  if (!kind) return null
+  if (!Array.isArray(raw.origins)) return null
+  const origins: string[] = []
+  for (const entry of raw.origins) {
+    if (origins.length >= VAULT_MAX_ORIGINS) break
+    const origin = normalizeVaultOrigin(entry)
+    if (!origin || origins.indexOf(origin) >= 0) continue
+    origins.push(origin)
+  }
+  if (origins.length === 0) return null
+  const createdRaw = typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : 0
+  const updatedRaw = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdRaw
+  const credential: VaultCredential = {
+    id,
+    label,
+    kind,
+    origins,
+    createdAt: Math.max(0, Math.floor(createdRaw)),
+    updatedAt: Math.max(0, Math.floor(updatedRaw)),
+  }
+  if (kind === "basic") {
+    const username = typeof raw.username === "string" ? raw.username.trim() : ""
+    if (!username || username.length > VAULT_MAX_USERNAME) return null
+    credential.username = username
+  }
+  if (kind === "header") {
+    const headerName = normalizeVaultHeaderName(raw.headerName)
+    if (!headerName) return null
+    credential.headerName = headerName
+  }
+  if (typeof raw.lastUsedAt === "number" && Number.isFinite(raw.lastUsedAt) && raw.lastUsedAt > 0) {
+    credential.lastUsedAt = Math.floor(raw.lastUsedAt)
+  }
+  return credential
+}
+
+function normalizeStoredVaultAuditEntry(raw: unknown): VaultAuditEntry | null {
+  if (!isRecord(raw)) return null
+  if (!isVaultAuditAction(raw.action)) return null
+  const atRaw = typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0
+  const entry: VaultAuditEntry = { at: Math.max(0, Math.floor(atRaw)), action: raw.action }
+  if (typeof raw.credentialId === "string" && raw.credentialId) entry.credentialId = raw.credentialId.slice(0, 96)
+  if (typeof raw.label === "string" && raw.label) entry.label = raw.label.slice(0, VAULT_MAX_LABEL)
+  if (typeof raw.host === "string" && raw.host) entry.host = raw.host.slice(0, 253)
+  if (typeof raw.path === "string" && raw.path) entry.path = raw.path.slice(0, VAULT_MAX_PATH)
+  if (typeof raw.purpose === "string" && raw.purpose) entry.purpose = raw.purpose.slice(0, VAULT_MAX_AUDIT_PURPOSE)
+  if (typeof raw.botId === "string" && raw.botId) entry.botId = raw.botId.slice(0, VAULT_MAX_BOT_ID)
+  if (typeof raw.method === "string" && raw.method) entry.method = raw.method.slice(0, 16)
+  if (typeof raw.status === "number" && Number.isFinite(raw.status)) entry.status = Math.max(0, Math.floor(raw.status))
+  if (typeof raw.ok === "boolean") entry.ok = raw.ok
+  if (typeof raw.sessionId === "string" && raw.sessionId) entry.sessionId = raw.sessionId.slice(0, 200)
+  if (typeof raw.requestId === "string" && raw.requestId) entry.requestId = raw.requestId.slice(0, 160)
+  if (typeof raw.error === "string" && raw.error) entry.error = raw.error.slice(0, VAULT_MAX_AUDIT_ERROR)
+  return entry
+}
+
+function normalizeStoredVaultState(raw: unknown): VaultState {
+  if (!isRecord(raw)) return { credentials: [], audit: [] }
+  const credentials: VaultCredential[] = []
+  if (Array.isArray(raw.credentials)) {
+    for (const entry of raw.credentials) {
+      if (credentials.length >= VAULT_MAX_CREDENTIALS) break
+      const credential = normalizeStoredVaultCredential(entry)
+      if (!credential) continue
+      if (credentials.some((item) => item.id === credential.id)) continue
+      credentials.push(credential)
+    }
+  }
+  const audit: VaultAuditEntry[] = []
+  if (Array.isArray(raw.audit)) {
+    for (const entry of raw.audit) {
+      if (audit.length >= VAULT_AUDIT_MAX) break
+      const normalized = normalizeStoredVaultAuditEntry(entry)
+      if (normalized) audit.push(normalized)
+    }
+  }
+  return { credentials, audit }
+}
+
+function normalizeStoredVaultPending(raw: unknown): VaultPending | null {
+  if (!isRecord(raw)) return null
+  const requestId = typeof raw.requestId === "string" ? raw.requestId.trim() : ""
+  if (!requestId || requestId.length > 160 || /[\u0000-\u0020\u007f]/.test(requestId)) return null
+  const serverId = typeof raw.serverId === "string" ? raw.serverId.trim() : ""
+  if (!serverId || serverId.length > 200) return null
+  const sessionID = typeof raw.sessionID === "string" ? raw.sessionID.trim() : ""
+  if (!sessionID || sessionID.length > 200 || /[\u0000-\u001f\u007f]/.test(sessionID)) return null
+  const method = normalizeVaultMethod(raw.method)
+  if (!method) return null
+  const url = typeof raw.url === "string" ? raw.url.trim() : ""
+  if (!parseVaultUrl(url)) return null
+  const purpose = typeof raw.purpose === "string" ? raw.purpose.trim() : ""
+  if (!purpose || purpose.length > VAULT_MAX_PURPOSE) return null
+  const expiresAt =
+    typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? Math.floor(raw.expiresAt) : 0
+  if (expiresAt <= 0) return null
+  const receivedAt =
+    typeof raw.receivedAt === "number" && Number.isFinite(raw.receivedAt) ? Math.floor(raw.receivedAt) : 0
+  const directory =
+    typeof raw.directory === "string" && raw.directory.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(raw.directory)
+      ? raw.directory
+      : ""
+  const headers = sanitizeVaultRequestHeaders(raw.headers)
+  if (headers === null) return null
+  const pending: VaultPending = {
+    requestId,
+    serverId,
+    directory,
+    sessionID,
+    method,
+    url,
+    purpose,
+    expiresAt,
+    receivedAt,
+  }
+  if (typeof raw.botId === "string" && raw.botId.trim())
+    pending.botId = raw.botId.trim().slice(0, 160)
+  if (Object.keys(headers).length > 0) pending.headers = headers
+  if (typeof raw.body === "string" && raw.body.length > 0 && raw.body.length <= VAULT_MAX_BODY)
+    pending.body = raw.body
+  if (typeof raw.credential === "string" && raw.credential.trim())
+    pending.credential = raw.credential.trim().slice(0, 160)
+  return pending
+}
+
+/**
+ * Extract the RPC event payload from `ServerEvent.data`. Desktop may surface
+ * the RPC event `data` directly or wrapped once (`{ data: payload }`, `{ payload }`
+ * or `{ properties }`), so unwrap defensively before validating fields.
+ */
+function extractVaultPayload(raw: unknown): Record<string, any> | null {
+  let current: unknown = raw
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (typeof current === "string") {
+      const text = current.trim()
+      if (!text || text.length > 200000 || text.charAt(0) !== "{") return null
+      try {
+        current = JSON.parse(text)
+      } catch {
+        return null
+      }
+    }
+    if (!isRecord(current)) return null
+    if (typeof current.requestId === "string" || typeof current.sessionID === "string") return current
+    if ("data" in current && current.data !== current) {
+      current = current.data
+      continue
+    }
+    if ("payload" in current && current.payload !== current) {
+      current = current.payload
+      continue
+    }
+    if (isRecord(current.properties)) {
+      current = current.properties
+      continue
+    }
+    return null
+  }
+  return null
+}
+
+function extractVaultRequestEvent(event: ServerEvent): VaultPending | null {
+  if (!event || typeof event !== "object") return null
+  const type = typeof event.type === "string" ? event.type : ""
+  if (type !== "rpc.bot.vaultRequest" && !type.endsWith("vaultRequest")) return null
+  const payload = extractVaultPayload((event as ServerEvent).data)
+  if (!payload) return null
+  const rawRequestId = typeof payload.requestId === "string" ? payload.requestId.trim() : ""
+  if (!rawRequestId || rawRequestId.length > 160 || /[\u0000-\u0020\u007f]/.test(rawRequestId)) return null
+  const sessionID = typeof payload.sessionID === "string" ? payload.sessionID.trim() : ""
+  if (!sessionID || sessionID.length > 200 || /[\u0000-\u001f\u007f]/.test(sessionID)) return null
+  const method = normalizeVaultMethod(payload.method)
+  if (!method) return null
+  const url = typeof payload.url === "string" ? payload.url.trim() : ""
+  if (!parseVaultUrl(url)) return null
+  const purpose = typeof payload.purpose === "string" ? payload.purpose.trim() : ""
+  if (!purpose || purpose.length > VAULT_MAX_PURPOSE) return null
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(purpose)) return null
+  if (typeof payload.expiresAt !== "number" || !Number.isFinite(payload.expiresAt) || payload.expiresAt <= 0)
+    return null
+  const expiresAt = Math.floor(payload.expiresAt)
+  const serverIdRaw =
+    typeof event.server === "string" && event.server
+      ? event.server
+      : typeof event.serverId === "string"
+        ? event.serverId
+        : ""
+  const serverId = serverIdRaw.trim()
+  if (!serverId || serverId.length > 200) return null
+  const payloadDirectory = typeof payload.directory === "string" ? payload.directory : ""
+  const eventDirectory = typeof event.directory === "string" ? event.directory : ""
+  let directory = payloadDirectory || eventDirectory || ""
+  if (!directory) {
+    const rawData = (event as ServerEvent).data
+    if (isRecord(rawData)) {
+      if (typeof rawData.directory === "string") directory = rawData.directory
+      if (!directory && isRecord(rawData.location) && typeof rawData.location.directory === "string") {
+        directory = rawData.location.directory
+      }
+    }
+    const eventLocation = (event as any).location
+    if (!directory && isRecord(eventLocation) && typeof eventLocation.directory === "string") {
+      directory = eventLocation.directory
+    }
+  }
+  if (directory.length > 4096 || /[\u0000-\u001f\u007f]/.test(directory)) directory = ""
+  const headers = sanitizeVaultRequestHeaders(payload.headers)
+  if (headers === null) return null
+  const pending: VaultPending = {
+    requestId: rawRequestId,
+    serverId,
+    directory,
+    sessionID,
+    method,
+    url,
+    purpose,
+    expiresAt,
+    receivedAt: Date.now(),
+  }
+  if (typeof payload.botId === "string" && payload.botId.trim()) pending.botId = payload.botId.trim().slice(0, 160)
+  if (Object.keys(headers).length > 0) pending.headers = headers
+  if (payload.body !== undefined && payload.body !== null) {
+    if (typeof payload.body !== "string" || payload.body.length > VAULT_MAX_BODY) return null
+    if (payload.body.length > 0) pending.body = payload.body
+  }
+  if (typeof payload.credential === "string" && payload.credential.trim())
+    pending.credential = payload.credential.trim().slice(0, 160)
+  return pending
+}
+
 // Window half ------------------------------------------------------------------------------------
 
 export default plugin.defineWindow((ctx) => {
@@ -955,6 +1733,18 @@ export default plugin.defineWindow((ctx) => {
   } catch {
     Models = null
   }
+  let Secrets: SecretsService | null = null
+  try {
+    Secrets = ctx.GetService("Secrets")
+  } catch {
+    Secrets = null
+  }
+  let Http: HttpService | null = null
+  try {
+    Http = ctx.GetService("Http")
+  } catch {
+    Http = null
+  }
 
   const changed = ctx.CreateSignal()
   const nameEditor = ctx.CreateEditor("")
@@ -963,11 +1753,17 @@ export default plugin.defineWindow((ctx) => {
   const editSystemEditor = ctx.CreateEditor("")
   const editColorEditor = ctx.CreateEditor("")
   const searchEditor = ctx.CreateEditor("")
+  const vaultSecretEditor = ctx.CreateEditor("")
+  const vaultLabelEditor = ctx.CreateEditor("")
+  const vaultOriginsEditor = ctx.CreateEditor("")
+  const vaultUserEditor = ctx.CreateEditor("")
+  const vaultHeaderEditor = ctx.CreateEditor("")
 
   let disposed = false
   let windowVisible = true
   let pollTimer: number | null = null
   let eventTimer: number | null = null
+  let vaultTickTimer: number | null = null
   let lastServerSignature = ""
 
   const runtimes: Record<string, ServerRuntime> = {}
@@ -1022,6 +1818,42 @@ export default plugin.defineWindow((ctx) => {
   const activeTabs = new Map<string, string>()
   const detailsOpen = new Map<string, boolean>()
   const selectedReports = new Map<string, string>()
+
+  // Vault metadata is the only vault data persisted in Store (never secrets); pending approval
+  // requests are ephemeral in-memory values shared across windows through Store.Memory.
+  const vaultStore = Store.Value<VaultState>(VAULT_STORE_KEY, { credentials: [], audit: [] })
+  const vaultPending = Store.Memory<VaultPending[]>(VAULT_PENDING_KEY, [])
+  let vaultCredentialForm: VaultCredentialForm = {
+    attempt: 0,
+    mode: "create",
+    credentialId: "",
+    kind: "bearer",
+    submitting: false,
+    error: "",
+    labelInvalid: false,
+    originsInvalid: false,
+    userInvalid: false,
+    headerInvalid: false,
+    secretInvalid: false,
+  }
+  let vaultRequestForm: VaultRequestForm = {
+    attempt: 0,
+    requestId: "",
+    choice: "",
+    kind: "bearer",
+    submitting: false,
+    action: "",
+    error: "",
+    labelInvalid: false,
+    originsInvalid: false,
+    userInvalid: false,
+    headerInvalid: false,
+    secretInvalid: false,
+  }
+  let vaultIdSeq = 0
+  const vaultDeleting: Record<string, boolean> = {}
+  const vaultRequestToasts = new Map<string, ToastHandle>()
+  let vaultDialogOpening = false
 
   function bump(): void {
     if (!disposed) changed.Fire()
@@ -2358,6 +3190,15 @@ export default plugin.defineWindow((ctx) => {
         onPress: view.Handler(() => openNewBotDialog(defaultServerKey(servers))),
       }),
       ui.button({
+        key: "vault",
+        text: "Vault",
+        icon: "lock",
+        variant: "neutral",
+        size: "small",
+        help: "Manage encrypted credentials for your bots",
+        onPress: view.Handler(() => openVaultPanel()),
+      }),
+      ui.button({
         key: "refresh",
         text: "Refresh",
         icon: "refresh",
@@ -2867,6 +3708,15 @@ export default plugin.defineWindow((ctx) => {
           minW: 0,
           help: entries.length > 0 ? `See all ${entries.length} bots across your servers` : "See all bots across your servers",
           onPress: view.Handler(() => openBotsInterface()),
+        }),
+        ui.iconButton({
+          key: "vault",
+          icon: "lock",
+          size: "small",
+          variant: "ghost-muted",
+          label: "Vault",
+          help: "Manage encrypted credentials for your bots",
+          onPress: view.Handler(() => openVaultPanel()),
         }),
         ui.iconButton({
           key: "new",
@@ -4400,6 +5250,3252 @@ export default plugin.defineWindow((ctx) => {
     return view.Memo("opencode-bot.edit", version, () => buildEditBotDialog(view, servers))
   }
 
+  // Vault --------------------------------------------------------------------------------------
+
+  function vaultSecretsAvailable(): boolean {
+    if (!Secrets) return false
+    try {
+      return Secrets.Available() === true
+    } catch {
+      return false
+    }
+  }
+
+  function vaultHttpAvailable(): boolean {
+    return !!Http && typeof Http.FetchAsync === "function"
+  }
+
+  function vaultKeyringError(): string {
+    return "OS keyring is unavailable. The vault is disabled (fail-closed)."
+  }
+
+  function vaultSecretKey(credentialId: string): string {
+    return `vault-${credentialId}`
+  }
+
+  function setVaultEditorText(editor: Editor, text: string): void {
+    try {
+      editor.SetText(text)
+    } catch {}
+  }
+
+  function clearVaultSecretEditor(): void {
+    setVaultEditorText(vaultSecretEditor, "")
+  }
+
+  function clearVaultNewCredentialEditors(): void {
+    setVaultEditorText(vaultLabelEditor, "")
+    setVaultEditorText(vaultOriginsEditor, "")
+    setVaultEditorText(vaultUserEditor, "")
+    setVaultEditorText(vaultHeaderEditor, "")
+    clearVaultSecretEditor()
+  }
+
+  function readVaultState(): VaultState {
+    try {
+      return normalizeStoredVaultState(vaultStore.Get())
+    } catch {
+      return { credentials: [], audit: [] }
+    }
+  }
+
+  function writeVaultState(next: VaultState): boolean {
+    try {
+      const clean = normalizeStoredVaultState({
+        credentials: (next.credentials || []).slice(0, VAULT_MAX_CREDENTIALS),
+        audit: (next.audit || []).slice(0, VAULT_AUDIT_MAX),
+      })
+      vaultStore.Set(clean)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function appendVaultAudit(entry: VaultAuditEntry): boolean {
+    try {
+      const state = readVaultState()
+      return writeVaultState({
+        credentials: state.credentials,
+        audit: [entry, ...state.audit].slice(0, VAULT_AUDIT_MAX),
+      })
+    } catch {
+      return false
+    }
+  }
+
+  function recordVaultErrorAudit(fields: {
+    credentialId?: string
+    label?: string
+    host?: string
+    path?: string
+    purpose?: string
+    botId?: string
+    method?: string
+    status?: number
+    sessionId?: string
+    requestId?: string
+    error?: string
+  }): void {
+    const entry: VaultAuditEntry = { at: Date.now(), action: "error" }
+    if (fields.credentialId) entry.credentialId = fields.credentialId.slice(0, 96)
+    if (fields.label) entry.label = fields.label.slice(0, VAULT_MAX_LABEL)
+    if (fields.host) entry.host = fields.host.slice(0, 253)
+    if (fields.path) entry.path = fields.path.slice(0, VAULT_MAX_PATH)
+    if (fields.purpose) entry.purpose = fields.purpose.slice(0, VAULT_MAX_AUDIT_PURPOSE)
+    if (fields.botId) entry.botId = fields.botId.slice(0, VAULT_MAX_BOT_ID)
+    if (fields.method) entry.method = fields.method.slice(0, 16)
+    if (typeof fields.status === "number" && Number.isFinite(fields.status)) {
+      entry.status = Math.max(0, Math.floor(fields.status))
+    }
+    if (fields.sessionId) entry.sessionId = fields.sessionId.slice(0, 200)
+    if (fields.requestId) entry.requestId = fields.requestId.slice(0, 160)
+    if (fields.error) entry.error = fields.error.slice(0, VAULT_MAX_AUDIT_ERROR)
+    appendVaultAudit(entry)
+  }
+
+  function recordVaultCredentialUse(credentialId: string, entry: VaultAuditEntry): void {
+    try {
+      const state = readVaultState()
+      const credentials = state.credentials.map((item) =>
+        item.id === credentialId ? { ...item, lastUsedAt: entry.at } : item,
+      )
+      writeVaultState({ credentials, audit: [entry, ...state.audit].slice(0, VAULT_AUDIT_MAX) })
+    } catch {}
+  }
+
+  function vaultPendingAuditMeta(pending: VaultPending): {
+    host: string
+    path: string
+    purpose: string
+    botId?: string
+  } {
+    const parsed = parseVaultUrl(pending.url)
+    const meta: { host: string; path: string; purpose: string; botId?: string } = {
+      host: parsed ? parsed.hostname : "",
+      path: parsed ? parsed.pathname.slice(0, VAULT_MAX_PATH) : "",
+      purpose: typeof pending.purpose === "string" ? pending.purpose.slice(0, VAULT_MAX_AUDIT_PURPOSE) : "",
+    }
+    if (typeof pending.botId === "string" && pending.botId) {
+      meta.botId = pending.botId.slice(0, VAULT_MAX_BOT_ID)
+    }
+    return meta
+  }
+
+  function readVaultPending(): VaultPending[] {
+    try {
+      const raw = vaultPending.Get()
+      if (!Array.isArray(raw)) return []
+      const result: VaultPending[] = []
+      for (const item of raw) {
+        if (result.length >= VAULT_MAX_PENDING) break
+        const pending = normalizeStoredVaultPending(item)
+        if (!pending) continue
+        if (result.some((existing) => existing.requestId === pending.requestId)) continue
+        result.push(pending)
+      }
+      return result
+    } catch {
+      return []
+    }
+  }
+
+  function writeVaultPending(list: VaultPending[]): void {
+    try {
+      vaultPending.Set(list.slice(0, VAULT_MAX_PENDING))
+    } catch {}
+  }
+
+  function dismissVaultRequestToast(requestId: string): void {
+    const handle = vaultRequestToasts.get(requestId)
+    if (!handle) return
+    vaultRequestToasts.delete(requestId)
+    try {
+      handle.Dismiss()
+    } catch {}
+  }
+
+  function dismissAllVaultRequestToasts(): void {
+    for (const requestId of Array.from(vaultRequestToasts.keys())) {
+      dismissVaultRequestToast(requestId)
+    }
+  }
+
+  function dismissStaleVaultRequestToasts(): void {
+    if (vaultRequestToasts.size === 0) return
+    const live = new Set<string>()
+    for (const item of readVaultPending()) live.add(item.requestId)
+    for (const requestId of Array.from(vaultRequestToasts.keys())) {
+      if (!live.has(requestId)) dismissVaultRequestToast(requestId)
+    }
+  }
+
+  function showVaultRequestToast(pending: VaultPending): void {
+    const requestId = pending.requestId
+    const description = pending.purpose || "A bot is asking to use a credential"
+    dismissVaultRequestToast(requestId)
+    let handle: ToastHandle | null = null
+    try {
+      if (typeof Toast.Show === "function") {
+        handle = Toast.Show({
+          title: "Vault request",
+          description,
+          icon: "lock",
+          persistent: true,
+          actions: [
+            {
+              label: "Review",
+              run: () => {
+                openVaultRequestDialog(requestId)
+              },
+            },
+          ],
+        })
+      }
+    } catch {
+      handle = null
+    }
+    if (!handle) {
+      try {
+        handle = Toast.Info("Vault request", description)
+      } catch {
+        handle = null
+      }
+    }
+    if (handle) vaultRequestToasts.set(requestId, handle)
+  }
+
+  function pruneExpiredVaultPending(now: number = Date.now()): VaultPending[] {
+    const list = readVaultPending()
+    const live: VaultPending[] = []
+    for (const item of list) {
+      if (item.expiresAt > now) live.push(item)
+      else dismissVaultRequestToast(item.requestId)
+    }
+    if (live.length !== list.length) writeVaultPending(live)
+    return live
+  }
+
+  function removeVaultPending(requestId: string): void {
+    dismissVaultRequestToast(requestId)
+    const list = readVaultPending()
+    const next = list.filter((item) => item.requestId !== requestId)
+    if (next.length !== list.length) writeVaultPending(next)
+  }
+
+  function vaultTick(): void {
+    if (disposed) return
+    const list = readVaultPending()
+    if (list.length === 0) return
+    pruneExpiredVaultPending(Date.now())
+    bump()
+  }
+
+  function vaultRequestDialogOpen(): boolean {
+    try {
+      return Dialog.IsOpen(VAULT_REQUEST_DIALOG) === true
+    } catch {
+      return false
+    }
+  }
+
+  function onVaultRequestEvent(event: ServerEvent): void {
+    if (disposed || !event) return
+    const pending = extractVaultRequestEvent(event)
+    if (!pending) return
+    const now = Date.now()
+    const live = pruneExpiredVaultPending(now)
+    if (pending.expiresAt <= now) return
+    if (live.some((item) => item.requestId === pending.requestId)) return
+    if (live.length >= VAULT_MAX_PENDING) return
+    writeVaultPending([...live, pending])
+    bump()
+    showVaultRequestToast(pending)
+    let anyOpen = true
+    try {
+      anyOpen = Dialog.AnyOpen() === true
+    } catch {
+      anyOpen = true
+    }
+    if (!anyOpen && !vaultRequestDialogOpen()) openVaultRequestDialog(pending.requestId)
+  }
+
+  // Vault form state ---------------------------------------------------------------------------
+
+  function resetVaultCredentialForm(): void {
+    vaultCredentialForm = {
+      attempt: vaultCredentialForm.attempt + 1,
+      mode: "create",
+      credentialId: "",
+      kind: "bearer",
+      submitting: false,
+      error: "",
+      labelInvalid: false,
+      originsInvalid: false,
+      userInvalid: false,
+      headerInvalid: false,
+      secretInvalid: false,
+    }
+    clearVaultNewCredentialEditors()
+  }
+
+  function resetVaultRequestForm(): void {
+    vaultRequestForm = {
+      attempt: vaultRequestForm.attempt + 1,
+      requestId: "",
+      choice: "",
+      kind: "bearer",
+      submitting: false,
+      action: "",
+      error: "",
+      labelInvalid: false,
+      originsInvalid: false,
+      userInvalid: false,
+      headerInvalid: false,
+      secretInvalid: false,
+    }
+    clearVaultNewCredentialEditors()
+  }
+
+  function prefillNewVaultCredentialEditors(pending: VaultPending): void {
+    const parsed = parseVaultUrl(pending.url)
+    const host = parsed ? parsed.hostname : ""
+    const origin = parsed ? parsed.origin : ""
+    const hint = typeof pending.credential === "string" ? pending.credential.trim() : ""
+    setVaultEditorText(vaultLabelEditor, hint ? hint.slice(0, VAULT_MAX_LABEL) : host)
+    setVaultEditorText(vaultOriginsEditor, origin)
+    setVaultEditorText(vaultUserEditor, "")
+    setVaultEditorText(vaultHeaderEditor, "")
+    clearVaultSecretEditor()
+    vaultRequestForm.kind = "bearer"
+  }
+
+  function defaultVaultChoice(pending: VaultPending, credentials: VaultCredential[]): string {
+    const parsed = parseVaultUrl(pending.url)
+    const origin = parsed ? parsed.origin : ""
+    if (!origin) return VAULT_NEW_CREDENTIAL
+    const matching = credentials.filter((item) => isVaultOriginAllowed(item, origin))
+    const hint = typeof pending.credential === "string" ? pending.credential.trim().toLowerCase() : ""
+    if (hint) {
+      const hinted = matching.find(
+        (item) => item.id.toLowerCase() === hint || item.label.toLowerCase() === hint,
+      )
+      if (hinted) return hinted.id
+    }
+    return matching.length > 0 ? matching[0].id : VAULT_NEW_CREDENTIAL
+  }
+
+  function newVaultCredentialId(existing: VaultCredential[]): string {
+    for (let tries = 0; tries < 32; tries += 1) {
+      vaultIdSeq += 1
+      const random = Math.floor(Math.random() * 0x1000000).toString(36)
+      const id = `v_${Date.now().toString(36)}_${vaultIdSeq.toString(36)}_${random}`
+      if (!isVaultCredentialId(id)) continue
+      if (existing.some((item) => item.id === id)) continue
+      return id
+    }
+    return `v_${Date.now().toString(36)}_${Math.floor(Math.random() * 0xffffffff).toString(36)}`
+  }
+
+  function readVaultCredentialDraft(kind: VaultCredentialKind): {
+    draft: VaultCredentialDraft
+    labelInvalid: boolean
+    originsInvalid: boolean
+    userInvalid: boolean
+    headerInvalid: boolean
+    error: string
+  } {
+    const label = editorText(vaultLabelEditor).trim()
+    let error = ""
+    let labelInvalid = false
+    if (!label) {
+      labelInvalid = true
+      error = "Enter a label for this credential."
+    } else if (label.length > VAULT_MAX_LABEL) {
+      labelInvalid = true
+      error = `Label must be ${VAULT_MAX_LABEL} characters or fewer.`
+    }
+    const originResult = parseVaultOriginsInput(editorText(vaultOriginsEditor))
+    const originsInvalid = originResult.error.length > 0
+    if (!error && originsInvalid) error = originResult.error
+    let username: string | undefined
+    let userInvalid = false
+    if (kind === "basic") {
+      username = editorText(vaultUserEditor).trim()
+      if (!username) {
+        userInvalid = true
+        if (!error) error = "Enter a username for Basic auth."
+      } else if (username.length > VAULT_MAX_USERNAME) {
+        userInvalid = true
+        if (!error) error = `Username must be ${VAULT_MAX_USERNAME} characters or fewer.`
+      }
+    }
+    let headerName: string | undefined
+    let headerInvalid = false
+    if (kind === "header") {
+      const rawHeader = editorText(vaultHeaderEditor)
+      const normalized = normalizeVaultHeaderName(rawHeader)
+      if (!normalized) {
+        headerInvalid = true
+        if (!error) {
+          error = rawHeader.trim()
+            ? "Use a valid header name that is not forbidden (Authorization, Cookie, Host and similar are not allowed)."
+            : "Enter a header name for the custom header."
+        }
+      } else {
+        headerName = normalized
+      }
+    }
+    const draft: VaultCredentialDraft = { label, kind, origins: originResult.origins }
+    if (kind === "basic" && username !== undefined) draft.username = username
+    if (kind === "header" && headerName !== undefined) draft.headerName = headerName
+    return { draft, labelInvalid, originsInvalid, userInvalid, headerInvalid, error }
+  }
+
+  function readVaultSecretRequired(): { secret: string; invalid: boolean; error: string } {
+    const secret = editorText(vaultSecretEditor)
+    if (!secret || secret.trim().length === 0) {
+      return { secret: "", invalid: true, error: "Enter the credential secret." }
+    }
+    if (utf8ByteLength(secret) > VAULT_SECRET_MAX_BYTES) {
+      return {
+        secret: "",
+        invalid: true,
+        error: `The secret must be ${VAULT_SECRET_MAX_BYTES} UTF-8 bytes or fewer.`,
+      }
+    }
+    return { secret, invalid: false, error: "" }
+  }
+
+  function readVaultSecretOptional(): { secret: string | null; invalid: boolean; error: string } {
+    const secret = editorText(vaultSecretEditor)
+    if (secret.length === 0) return { secret: null, invalid: false, error: "" }
+    if (secret.trim().length === 0) {
+      return {
+        secret: "",
+        invalid: true,
+        error: "Enter a secret or leave the field blank to keep the current one.",
+      }
+    }
+    if (utf8ByteLength(secret) > VAULT_SECRET_MAX_BYTES) {
+      return {
+        secret: "",
+        invalid: true,
+        error: `The secret must be ${VAULT_SECRET_MAX_BYTES} UTF-8 bytes or fewer.`,
+      }
+    }
+    return { secret, invalid: false, error: "" }
+  }
+
+  async function saveVaultCredential(
+    mode: "create" | "edit",
+    credentialId: string,
+    draft: VaultCredentialDraft,
+    secret: string | null,
+  ): Promise<VaultSaveResult> {
+    if (!Secrets || !vaultSecretsAvailable()) return { ok: false, error: vaultKeyringError() }
+    const secretService = Secrets
+    if (secret !== null) {
+      if (typeof secret !== "string" || secret.length === 0) {
+        return { ok: false, error: "Enter the credential secret." }
+      }
+      if (utf8ByteLength(secret) > VAULT_SECRET_MAX_BYTES) {
+        return { ok: false, error: `The secret must be ${VAULT_SECRET_MAX_BYTES} UTF-8 bytes or fewer.` }
+      }
+    } else if (mode === "create") {
+      return { ok: false, error: "Enter the credential secret." }
+    }
+    const label = typeof draft.label === "string" ? draft.label.trim() : ""
+    if (!label || label.length > VAULT_MAX_LABEL) return { ok: false, error: "Enter a valid credential label." }
+    const origins: string[] = []
+    for (const origin of draft.origins || []) {
+      const normalized = normalizeVaultOrigin(origin)
+      if (normalized && origins.indexOf(normalized) < 0) origins.push(normalized)
+      if (origins.length >= VAULT_MAX_ORIGINS) break
+    }
+    if (origins.length === 0) return { ok: false, error: "Enter at least one allowed origin." }
+    const kind = draft.kind
+    if (kind !== "bearer" && kind !== "basic" && kind !== "header") {
+      return { ok: false, error: "Choose the credential kind." }
+    }
+    const username = typeof draft.username === "string" ? draft.username.trim() : ""
+    if (kind === "basic" && (!username || username.length > VAULT_MAX_USERNAME)) {
+      return { ok: false, error: "Enter a username for Basic auth." }
+    }
+    const headerName = kind === "header" ? normalizeVaultHeaderName(draft.headerName) : null
+    if (kind === "header" && !headerName) {
+      return { ok: false, error: "Enter a valid header name." }
+    }
+    const state = readVaultState()
+    const existing = mode === "edit" ? state.credentials.find((item) => item.id === credentialId) : undefined
+    if (mode === "edit" && !existing) return { ok: false, error: "This credential no longer exists." }
+    const now = Date.now()
+    let id = existing ? existing.id : mode === "edit" ? credentialId : ""
+    if (!id || !isVaultCredentialId(id)) {
+      if (mode === "edit") return { ok: false, error: "Invalid credential id." }
+      id = newVaultCredentialId(state.credentials)
+    }
+    if (mode === "create" && state.credentials.some((item) => item.id === id)) {
+      id = newVaultCredentialId(state.credentials)
+    }
+    if (!isVaultCredentialId(id)) return { ok: false, error: "Invalid credential id." }
+    const key = vaultSecretKey(id)
+    let previousSecret: string | null = null
+    let setNewSecret = false
+    if (secret !== null) {
+      if (mode === "edit") {
+        try {
+          const old = await secretService.GetAsync(key)
+          if (typeof old === "string") previousSecret = old
+        } catch {
+          previousSecret = null
+        }
+      }
+      let stored = false
+      try {
+        stored = (await secretService.SetAsync(key, secret)) === true
+      } catch {
+        stored = false
+      }
+      if (!stored) {
+        recordVaultErrorAudit({
+          credentialId: existing ? existing.id : undefined,
+          label,
+          error: "Could not store the secret in the OS keyring.",
+        })
+        return { ok: false, error: "Could not store the secret in the OS keyring. The vault is fail-closed." }
+      }
+      setNewSecret = true
+    }
+    const latestState = readVaultState()
+    const latestExisting =
+      mode === "edit" ? latestState.credentials.find((item) => item.id === id) : undefined
+    if (mode === "edit" && !latestExisting) {
+      if (setNewSecret) {
+        try {
+          await secretService.DeleteAsync(key)
+        } catch {}
+      }
+      return { ok: false, error: "This credential no longer exists." }
+    }
+    if (mode === "create" && latestState.credentials.some((item) => item.id === id)) {
+      if (setNewSecret) {
+        try {
+          await secretService.DeleteAsync(key)
+        } catch {}
+      }
+      return { ok: false, error: "Could not allocate a credential id. Try again." }
+    }
+    const credential: VaultCredential = {
+      id,
+      label,
+      kind,
+      origins,
+      createdAt: latestExisting ? latestExisting.createdAt : existing ? existing.createdAt : now,
+      updatedAt: now,
+    }
+    if (kind === "basic") credential.username = username
+    if (kind === "header" && headerName) credential.headerName = headerName
+    if (latestExisting && typeof latestExisting.lastUsedAt === "number") {
+      credential.lastUsedAt = latestExisting.lastUsedAt
+    } else if (existing && typeof existing.lastUsedAt === "number") {
+      credential.lastUsedAt = existing.lastUsedAt
+    }
+    const auditEntry: VaultAuditEntry = {
+      at: now,
+      action: mode === "create" ? "create" : "update",
+      credentialId: id,
+      label,
+      ok: true,
+    }
+    const credentials =
+      mode === "create"
+        ? [credential, ...latestState.credentials].slice(0, VAULT_MAX_CREDENTIALS)
+        : latestState.credentials.map((item) => (item.id === id ? credential : item))
+    const audit = [auditEntry, ...latestState.audit].slice(0, VAULT_AUDIT_MAX)
+    const saved = writeVaultState({ credentials, audit })
+    if (!saved) {
+      if (setNewSecret) {
+        if (mode === "edit" && typeof previousSecret === "string" && previousSecret.length > 0) {
+          try {
+            const restored = await secretService.SetAsync(key, previousSecret)
+            if (restored !== true) {
+              try {
+                await secretService.DeleteAsync(key)
+              } catch {}
+            }
+          } catch {}
+        } else {
+          try {
+            await secretService.DeleteAsync(key)
+          } catch {}
+        }
+      }
+      return { ok: false, error: "Could not save the vault metadata. The credential was not saved." }
+    }
+    bump()
+    return { ok: true, credential }
+  }
+
+  // Vault credential actions -------------------------------------------------------------------
+
+  function setVaultCredentialKind(value: string): void {
+    if (vaultCredentialForm.submitting) return
+    const kind: VaultCredentialKind = value === "basic" || value === "header" ? value : "bearer"
+    vaultCredentialForm.kind = kind
+    vaultCredentialForm.error = ""
+    vaultCredentialForm.userInvalid = false
+    vaultCredentialForm.headerInvalid = false
+    bump()
+  }
+
+  function openVaultCredentialDialog(credentialId?: string): void {
+    if (disposed) return
+    resetVaultCredentialForm()
+    if (credentialId) {
+      const credential = readVaultState().credentials.find((item) => item.id === credentialId)
+      if (!credential) {
+        try {
+          Toast.Error("Credential not found", "It may have already been deleted.")
+        } catch {}
+        bump()
+        return
+      }
+      vaultCredentialForm.mode = "edit"
+      vaultCredentialForm.credentialId = credential.id
+      vaultCredentialForm.kind = credential.kind
+      setVaultEditorText(vaultLabelEditor, credential.label)
+      setVaultEditorText(vaultOriginsEditor, credential.origins.join(", "))
+      if (credential.kind === "basic") setVaultEditorText(vaultUserEditor, credential.username || "")
+      if (credential.kind === "header") setVaultEditorText(vaultHeaderEditor, credential.headerName || "")
+      clearVaultSecretEditor()
+    } else {
+      vaultCredentialForm.mode = "create"
+      vaultCredentialForm.credentialId = ""
+      vaultCredentialForm.kind = "bearer"
+    }
+    bump()
+    vaultDialogOpening = true
+    try {
+      Dialog.Open(VAULT_CREDENTIAL_DIALOG, {
+        mode: vaultCredentialForm.mode,
+        credentialId: vaultCredentialForm.credentialId,
+      })
+    } catch (error) {
+      resetVaultCredentialForm()
+      bump()
+      try {
+        Toast.Error("Could not open vault credential", describeError(error))
+      } catch {}
+    } finally {
+      vaultDialogOpening = false
+    }
+  }
+
+  function closeVaultCredentialDialog(): void {
+    closeOpenDialog()
+    resetVaultCredentialForm()
+    bump()
+  }
+
+  async function submitVaultCredential(): Promise<void> {
+    if (vaultCredentialForm.submitting || disposed) return
+    const form = vaultCredentialForm
+    const attempt = form.attempt
+    if (!vaultSecretsAvailable() || !Secrets) {
+      vaultCredentialForm.error = vaultKeyringError()
+      bump()
+      try {
+        Toast.Error("OS keyring unavailable", vaultKeyringError())
+      } catch {}
+      return
+    }
+    const editing = form.mode === "edit"
+    if (editing) {
+      const existing = readVaultState().credentials.find((item) => item.id === form.credentialId)
+      if (!existing) {
+        vaultCredentialForm.error = "This credential no longer exists."
+        bump()
+        return
+      }
+    }
+    const draftResult = readVaultCredentialDraft(form.kind)
+    const secretResult = editing ? readVaultSecretOptional() : readVaultSecretRequired()
+    vaultCredentialForm.labelInvalid = draftResult.labelInvalid
+    vaultCredentialForm.originsInvalid = draftResult.originsInvalid
+    vaultCredentialForm.userInvalid = draftResult.userInvalid
+    vaultCredentialForm.headerInvalid = draftResult.headerInvalid
+    vaultCredentialForm.secretInvalid = secretResult.invalid
+    const error = draftResult.error || secretResult.error
+    if (error) {
+      vaultCredentialForm.error = error
+      bump()
+      return
+    }
+    vaultCredentialForm.submitting = true
+    vaultCredentialForm.error = ""
+    bump()
+    let result: VaultSaveResult
+    try {
+      result = await saveVaultCredential(form.mode, form.credentialId, draftResult.draft, secretResult.secret)
+    } catch (caught) {
+      result = {
+        ok: false,
+        error: redactVaultText(
+          describeError(caught),
+          typeof secretResult.secret === "string" ? secretResult.secret : "",
+          null,
+        ),
+      }
+    }
+    if (disposed) return
+    if (vaultCredentialForm.attempt !== attempt) return
+    if (!result.ok) {
+      vaultCredentialForm.submitting = false
+      vaultCredentialForm.error = result.error
+      clearVaultSecretEditor()
+      bump()
+      try {
+        Toast.Error(editing ? "Could not update credential" : "Could not save credential", result.error)
+      } catch {}
+      return
+    }
+    const savedLabel = result.credential.label
+    clearVaultSecretEditor()
+    resetVaultCredentialForm()
+    bump()
+    closeOpenDialog()
+    try {
+      Toast.Success(
+        editing ? "Credential updated" : "Credential saved",
+        `${savedLabel} is encrypted in your OS keyring.`,
+      )
+    } catch {}
+    bump()
+  }
+
+  async function deleteVaultCredential(credentialId: string): Promise<void> {
+    if (disposed || vaultDeleting[credentialId] === true) return
+    const credential = readVaultState().credentials.find((item) => item.id === credentialId)
+    if (!credential) {
+      try {
+        Toast.Error("Credential not found", "It may have already been deleted.")
+      } catch {}
+      bump()
+      return
+    }
+    let confirmed = false
+    try {
+      confirmed = await Dialog.ConfirmAsync({
+        title: `Delete credential "${credential.label}"?`,
+        body: "This removes the credential from the OS keyring. Bots will no longer be able to use it.",
+        confirmLabel: "Delete credential",
+        destructive: true,
+      })
+    } catch (error) {
+      try {
+        Toast.Error("Could not delete credential", describeError(error))
+      } catch {}
+      return
+    }
+    if (!confirmed || disposed) return
+    if (!vaultSecretsAvailable() || !Secrets) {
+      const message = vaultKeyringError()
+      appendVaultAudit({
+        at: Date.now(),
+        action: "error",
+        credentialId: credential.id,
+        label: credential.label,
+        ok: false,
+        error: message,
+      })
+      try {
+        Toast.Error("Could not delete credential", message)
+      } catch {}
+      bump()
+      return
+    }
+    const secretService = Secrets
+    vaultDeleting[credentialId] = true
+    bump()
+    try {
+      const current = readVaultState().credentials.find((item) => item.id === credentialId)
+      if (!current) {
+        try {
+          Toast.Error("Credential not found", "It may have already been deleted.")
+        } catch {}
+        return
+      }
+      try {
+        const deleted = (await secretService.DeleteAsync(vaultSecretKey(credentialId))) === true
+        if (!deleted) {
+          // DeleteAsync returns false when the secret is already absent; tolerate that,
+          // but fail closed if a value still exists or the keyring cannot be read.
+          const leftover = await secretService.GetAsync(vaultSecretKey(credentialId))
+          if (typeof leftover === "string" && leftover.length > 0) {
+            throw new Error("secret still present")
+          }
+        }
+      } catch {
+        const message = "Could not remove the secret from the OS keyring."
+        recordVaultErrorAudit({ credentialId: current.id, label: current.label, error: message })
+        try {
+          Toast.Error("Could not delete credential", message)
+        } catch {}
+        bump()
+        return
+      }
+      const state = readVaultState()
+      const credentials = state.credentials.filter((item) => item.id !== credentialId)
+      const entry: VaultAuditEntry = {
+        at: Date.now(),
+        action: "delete",
+        credentialId: current.id,
+        label: current.label,
+        ok: true,
+      }
+      const saved = writeVaultState({ credentials, audit: [entry, ...state.audit].slice(0, VAULT_AUDIT_MAX) })
+      if (!saved) {
+        try {
+          Toast.Error("Could not delete credential", "The vault metadata could not be saved.")
+        } catch {}
+        bump()
+        return
+      }
+      bump()
+      try {
+        Toast.Success("Credential deleted", `${current.label} was removed from the vault.`)
+      } catch {}
+    } finally {
+      delete vaultDeleting[credentialId]
+      bump()
+    }
+  }
+
+  // Vault request actions ----------------------------------------------------------------------
+
+  function setVaultRequestChoice(value: string): void {
+    if (vaultRequestForm.submitting) return
+    const pending = readVaultPending().find((item) => item.requestId === vaultRequestForm.requestId)
+    if (!pending) return
+    const parsed = parseVaultUrl(pending.url)
+    const origin = parsed ? parsed.origin : ""
+    const credentials = readVaultState().credentials
+    const valid =
+      value === VAULT_NEW_CREDENTIAL ||
+      credentials.some((item) => item.id === value && isVaultOriginAllowed(item, origin))
+    if (!valid) return
+    vaultRequestForm.choice = value
+    vaultRequestForm.error = ""
+    vaultRequestForm.labelInvalid = false
+    vaultRequestForm.originsInvalid = false
+    vaultRequestForm.userInvalid = false
+    vaultRequestForm.headerInvalid = false
+    vaultRequestForm.secretInvalid = false
+    if (value === VAULT_NEW_CREDENTIAL) {
+      prefillNewVaultCredentialEditors(pending)
+    } else {
+      clearVaultNewCredentialEditors()
+    }
+    bump()
+  }
+
+  function setVaultRequestKind(value: string): void {
+    if (vaultRequestForm.submitting) return
+    const kind: VaultCredentialKind = value === "basic" || value === "header" ? value : "bearer"
+    vaultRequestForm.kind = kind
+    vaultRequestForm.error = ""
+    vaultRequestForm.userInvalid = false
+    vaultRequestForm.headerInvalid = false
+    bump()
+  }
+
+  function openVaultRequestDialog(requestId: string): void {
+    if (disposed) return
+    const id = typeof requestId === "string" ? requestId.trim() : ""
+    if (!id) return
+    resetVaultRequestForm()
+    vaultRequestForm.requestId = id
+    const pending = readVaultPending().find((item) => item.requestId === id)
+    if (pending) {
+      const credentials = readVaultState().credentials
+      vaultRequestForm.choice = defaultVaultChoice(pending, credentials)
+      if (vaultRequestForm.choice === VAULT_NEW_CREDENTIAL) prefillNewVaultCredentialEditors(pending)
+    }
+    bump()
+    vaultDialogOpening = true
+    try {
+      Dialog.Open(VAULT_REQUEST_DIALOG, { requestId: id })
+    } catch (error) {
+      resetVaultRequestForm()
+      bump()
+      try {
+        Toast.Error("Could not open vault request", describeError(error))
+      } catch {}
+    } finally {
+      vaultDialogOpening = false
+    }
+  }
+
+  function closeVaultRequestDialog(): void {
+    const requestId = vaultRequestForm.requestId
+    closeOpenDialog()
+    resetVaultRequestForm()
+    if (requestId && !readVaultPending().some((item) => item.requestId === requestId)) {
+      dismissVaultRequestToast(requestId)
+    }
+    bump()
+  }
+
+  async function completeVaultRequestRemote(
+    pending: VaultPending,
+    input: Record<string, unknown>,
+  ): Promise<RpcResult<{ accepted?: boolean }>> {
+    try {
+      if (!pending.serverId) return { ok: false, kind: "error", message: "The server for this request is unknown." }
+      if (pending.directory) {
+        return await callRpc<{ accepted?: boolean }>(
+          pending.serverId,
+          "completeVaultRequest",
+          input,
+          pending.directory,
+        )
+      }
+      return await rpcForServer<{ accepted?: boolean }>(pending.serverId, "completeVaultRequest", input)
+    } catch (error) {
+      return { ok: false, kind: "error", message: describeError(error) }
+    }
+  }
+
+  async function executeVaultRequest(
+    pending: VaultPending,
+    credential: VaultCredential,
+    secret: string,
+  ): Promise<VaultExecutionResult> {
+    const fail = (message: string): VaultExecutionResult => ({
+      ok: false,
+      status: 0,
+      bodyText: "",
+      error: message,
+    })
+    if (!Http || typeof Http.FetchAsync !== "function") {
+      return fail("HTTP networking is unavailable. Requests cannot be sent.")
+    }
+    const http = Http
+    if (typeof secret !== "string" || secret.length === 0) {
+      return fail("The credential secret is unavailable.")
+    }
+    const parsed = parseVaultUrl(pending.url)
+    if (!parsed) return fail("The request URL is not an allowed HTTP(S) URL.")
+    const origin = parsed.origin
+    if (!isVaultOriginAllowed(credential, origin)) {
+      return fail(`The credential is not allowed for ${origin}.`)
+    }
+    const method = normalizeVaultMethod(pending.method)
+    if (!method) return fail("The request method is not allowed.")
+    const cleanHeaders = sanitizeVaultRequestHeaders(pending.headers)
+    if (cleanHeaders === null) return fail("The request headers are not valid.")
+    const headers: Record<string, string> = {}
+    for (const name of Object.keys(cleanHeaders)) headers[name] = cleanHeaders[name]
+    let basicAuth: BasicAuth | undefined
+    if (credential.kind === "bearer") {
+      deleteVaultHeaderCaseInsensitive(headers, "authorization")
+      headers["Authorization"] = `Bearer ${secret}`
+    } else if (credential.kind === "basic") {
+      deleteVaultHeaderCaseInsensitive(headers, "authorization")
+      const user = typeof credential.username === "string" ? credential.username : ""
+      if (!user) return fail("The credential has no username.")
+      basicAuth = { user, password: secret }
+    } else if (credential.kind === "header") {
+      const headerName = normalizeVaultHeaderName(credential.headerName)
+      if (!headerName) return fail("The credential header name is not allowed.")
+      deleteVaultHeaderCaseInsensitive(headers, headerName.toLowerCase())
+      headers[headerName] = secret
+    } else {
+      return fail("The credential kind is not supported.")
+    }
+    const request: HttpRequest = {
+      url: pending.url,
+      method,
+      headers,
+      timeout: VAULT_REQUEST_TIMEOUT_S,
+      responseType: "text",
+    }
+    if (typeof pending.body === "string" && pending.body.length > 0 && method !== "GET" && method !== "HEAD") {
+      request.body = pending.body
+    }
+    if (basicAuth) request.basicAuth = basicAuth
+    let response: HttpResponse<string> | null = null
+    let failed = false
+    let failure: unknown = null
+    try {
+      response = await http.FetchAsync<string>(request)
+    } catch (error) {
+      failed = true
+      failure = error
+    }
+    if (failed) {
+      return {
+        ok: true,
+        status: 0,
+        bodyText: "",
+        error: redactVaultText(describeError(failure), secret, credential).slice(0, 1000),
+      }
+    }
+    const statusValue =
+      response && typeof response.status === "number" && Number.isFinite(response.status) ? response.status : 0
+    const status = Math.max(0, Math.floor(statusValue))
+    const rawText = response && typeof response.text === "string" ? response.text : ""
+    const rawError = response && typeof response.error === "string" ? response.error : ""
+    const bodyText = redactVaultText(rawText, secret, credential).slice(0, VAULT_MAX_RESPONSE_TEXT)
+    const errorText = rawError ? redactVaultText(rawError, secret, credential).slice(0, 1000) : ""
+    return { ok: true, status, bodyText, error: errorText }
+  }
+
+  async function approveVaultRequest(): Promise<void> {
+    if (vaultRequestForm.submitting || disposed) return
+    const attempt = vaultRequestForm.attempt
+    const requestId = vaultRequestForm.requestId
+    const pending = readVaultPending().find((item) => item.requestId === requestId)
+    if (!pending) {
+      vaultRequestForm.error = "This vault request has expired or is no longer available."
+      bump()
+      return
+    }
+    const parsed = parseVaultUrl(pending.url)
+    const origin = parsed ? parsed.origin : ""
+    const host = parsed ? parsed.hostname : ""
+    if (!parsed || !origin || !host) {
+      vaultRequestForm.error = "The request URL is not allowed."
+      bump()
+      return
+    }
+    const auditMeta = vaultPendingAuditMeta(pending)
+    const now = Date.now()
+    if (now > pending.expiresAt) {
+      vaultRequestForm.error = "This vault request has expired and cannot be approved."
+      bump()
+      try {
+        Toast.Error("Vault request expired", "This request has expired and cannot be approved.")
+      } catch {}
+      return
+    }
+    if (!vaultSecretsAvailable() || !Secrets) {
+      const message = vaultKeyringError()
+      vaultRequestForm.error = message
+      bump()
+      recordVaultErrorAudit({
+        ...auditMeta,
+        method: pending.method,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+        error: message,
+      })
+      return
+    }
+    if (!vaultHttpAvailable() || !Http) {
+      const message = "HTTP networking is unavailable. Requests cannot be sent."
+      vaultRequestForm.error = message
+      bump()
+      recordVaultErrorAudit({
+        ...auditMeta,
+        method: pending.method,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+        error: message,
+      })
+      return
+    }
+    const credentials = readVaultState().credentials
+    const originCredentials = credentials.filter((item) => isVaultOriginAllowed(item, origin))
+    let choice = vaultRequestForm.choice
+    if (choice !== VAULT_NEW_CREDENTIAL && !originCredentials.some((item) => item.id === choice)) {
+      choice = defaultVaultChoice(pending, credentials)
+    }
+    let selectedCredential: VaultCredential | null = null
+    let newDraft: VaultCredentialDraft | null = null
+    let newSecret: string | null = null
+    if (choice === VAULT_NEW_CREDENTIAL) {
+      const draftResult = readVaultCredentialDraft(vaultRequestForm.kind)
+      const secretResult = readVaultSecretRequired()
+      let originsInvalid = draftResult.originsInvalid
+      let error = draftResult.error
+      if (!originsInvalid && draftResult.draft.origins.indexOf(origin) < 0) {
+        originsInvalid = true
+        if (!error) error = `Allowed origins must include ${origin}.`
+      }
+      vaultRequestForm.labelInvalid = draftResult.labelInvalid
+      vaultRequestForm.originsInvalid = originsInvalid
+      vaultRequestForm.userInvalid = draftResult.userInvalid
+      vaultRequestForm.headerInvalid = draftResult.headerInvalid
+      vaultRequestForm.secretInvalid = secretResult.invalid
+      const firstError = error || secretResult.error
+      if (firstError) {
+        vaultRequestForm.choice = VAULT_NEW_CREDENTIAL
+        vaultRequestForm.error = firstError
+        bump()
+        return
+      }
+      newDraft = draftResult.draft
+      newSecret = secretResult.secret
+    } else {
+      const match = originCredentials.find((item) => item.id === choice)
+      if (!match) {
+        vaultRequestForm.error = "Select a credential that is allowed for this origin."
+        bump()
+        return
+      }
+      selectedCredential = match
+    }
+    vaultRequestForm.choice = choice
+    vaultRequestForm.submitting = true
+    vaultRequestForm.action = "approve"
+    vaultRequestForm.error = ""
+    bump()
+    let secret = ""
+    let activeCredential: VaultCredential | null = selectedCredential
+    try {
+      if (newDraft) {
+        const saved = await saveVaultCredential("create", "", newDraft, newSecret)
+        if (disposed) return
+        if (vaultRequestForm.attempt !== attempt) return
+        if (!saved.ok) {
+          vaultRequestForm.submitting = false
+          vaultRequestForm.action = ""
+          vaultRequestForm.error = saved.error
+          clearVaultSecretEditor()
+          bump()
+          try {
+            Toast.Error("Could not save credential", saved.error)
+          } catch {}
+          return
+        }
+        activeCredential = saved.credential
+        clearVaultSecretEditor()
+        if (!isVaultOriginAllowed(activeCredential, origin)) {
+          const message = `The credential is not allowed for ${origin}.`
+          vaultRequestForm.submitting = false
+          vaultRequestForm.action = ""
+          vaultRequestForm.error = message
+          bump()
+          recordVaultErrorAudit({
+            ...auditMeta,
+            credentialId: activeCredential.id,
+            label: activeCredential.label,
+            method: pending.method,
+            sessionId: pending.sessionID,
+            requestId: pending.requestId,
+            error: message,
+          })
+          try {
+            Toast.Error("Could not use credential", message)
+          } catch {}
+          return
+        }
+      }
+      if (!activeCredential) {
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = "Select a credential."
+        bump()
+        return
+      }
+      const freshCredential = readVaultState().credentials.find((item) => item.id === activeCredential!.id)
+      if (!freshCredential) {
+        const message = "The credential is no longer available."
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: activeCredential.id,
+          label: activeCredential.label,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not use credential", message)
+        } catch {}
+        return
+      }
+      if (!isVaultOriginAllowed(freshCredential, origin)) {
+        const message = `The credential is not allowed for ${origin}.`
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: freshCredential.id,
+          label: freshCredential.label,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not use credential", message)
+        } catch {}
+        return
+      }
+      activeCredential = freshCredential
+      const secretService = Secrets
+      if (!secretService || !vaultSecretsAvailable()) {
+        const message = vaultKeyringError()
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: activeCredential.id,
+          label: activeCredential.label,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not use credential", message)
+        } catch {}
+        return
+      }
+      let read: string | null = null
+      try {
+        read = await secretService.GetAsync(vaultSecretKey(activeCredential.id))
+      } catch {
+        read = null
+      }
+      if (disposed) return
+      if (vaultRequestForm.attempt !== attempt) return
+      if (typeof read !== "string" || read.length === 0) {
+        const message = "The credential secret could not be read from the OS keyring."
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: activeCredential.id,
+          label: activeCredential.label,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not use credential", message)
+        } catch {}
+        return
+      }
+      secret = read
+      const execution = await executeVaultRequest(pending, activeCredential, secret)
+      if (disposed) return
+      if (!execution.ok) {
+        const message = redactVaultText(execution.error, secret, activeCredential)
+        if (vaultRequestForm.attempt === attempt) {
+          vaultRequestForm.submitting = false
+          vaultRequestForm.action = ""
+          vaultRequestForm.error = message
+          bump()
+        }
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: activeCredential.id,
+          label: activeCredential.label,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not send vault request", message)
+        } catch {}
+        return
+      }
+      const status = Math.max(0, Math.floor(Number.isFinite(execution.status) ? execution.status : 0))
+      const bodyText = execution.bodyText
+      const errorText = execution.error
+      const completion: Record<string, unknown> = {
+        requestId: pending.requestId,
+        approved: true,
+        status,
+        bodyText,
+      }
+      if (errorText) completion.error = errorText
+      const useEntry: VaultAuditEntry = {
+        at: Date.now(),
+        action: "use",
+        ...auditMeta,
+        credentialId: activeCredential.id,
+        label: activeCredential.label,
+        method: pending.method,
+        status,
+        ok: status >= 200 && status < 300 && !errorText,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+      }
+      if (errorText) useEntry.error = errorText.slice(0, VAULT_MAX_AUDIT_ERROR)
+      recordVaultCredentialUse(activeCredential.id, useEntry)
+      const rpc = await completeVaultRequestRemote(pending, completion)
+      if (disposed) return
+      if (!rpc.ok || !isRecord(rpc.data) || rpc.data.accepted !== true) {
+        const rawMessage = rpc.ok
+          ? "The server did not accept the response."
+          : rpc.message || "Could not reach the server."
+        const message = redactVaultText(rawMessage, secret, activeCredential)
+        if (vaultRequestForm.attempt === attempt) {
+          vaultRequestForm.submitting = false
+          vaultRequestForm.action = ""
+          vaultRequestForm.error = message
+          bump()
+        }
+        recordVaultErrorAudit({
+          ...auditMeta,
+          credentialId: activeCredential.id,
+          label: activeCredential.label,
+          method: pending.method,
+          status,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: message,
+        })
+        try {
+          Toast.Error("Could not complete vault request", message)
+        } catch {}
+        return
+      }
+      removeVaultPending(pending.requestId)
+      if (vaultRequestForm.attempt === attempt) {
+        clearVaultSecretEditor()
+        resetVaultRequestForm()
+        bump()
+        closeOpenDialog()
+        try {
+          if (status >= 200 && status < 300 && !errorText) {
+            Toast.Success("Request sent", `${pending.method} ${host} returned HTTP ${status}.`)
+          } else {
+            Toast.Info(
+              "Request completed",
+              `${pending.method} ${host} returned HTTP ${status}${errorText ? " with an error." : "."}`,
+            )
+          }
+        } catch {}
+      } else {
+        clearVaultSecretEditor()
+      }
+      bump()
+    } catch (caught) {
+      if (disposed) return
+      const message = redactVaultText(describeError(caught), secret, activeCredential)
+      if (vaultRequestForm.attempt === attempt) {
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+      }
+      recordVaultErrorAudit({
+        ...auditMeta,
+        credentialId: activeCredential ? activeCredential.id : undefined,
+        label: activeCredential ? activeCredential.label : undefined,
+        method: pending.method,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+        error: message,
+      })
+      try {
+        Toast.Error("Vault request failed", message)
+      } catch {}
+    }
+  }
+
+  async function denyVaultRequest(): Promise<void> {
+    if (vaultRequestForm.submitting || disposed) return
+    const attempt = vaultRequestForm.attempt
+    const pending = readVaultPending().find((item) => item.requestId === vaultRequestForm.requestId)
+    if (!pending) {
+      vaultRequestForm.error = "This vault request has expired or is no longer available."
+      bump()
+      return
+    }
+    const parsed = parseVaultUrl(pending.url)
+    const host = parsed ? parsed.hostname : ""
+    const auditMeta = vaultPendingAuditMeta(pending)
+    const now = Date.now()
+    if (now > pending.expiresAt) {
+      const message = "This vault request has expired."
+      appendVaultAudit({
+        at: now,
+        action: "deny",
+        ...auditMeta,
+        method: pending.method,
+        ok: false,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+        error: message,
+      })
+      removeVaultPending(pending.requestId)
+      if (vaultRequestForm.attempt === attempt) {
+        vaultRequestForm.error = message
+        clearVaultSecretEditor()
+        resetVaultRequestForm()
+        bump()
+        closeOpenDialog()
+      }
+      bump()
+      try {
+        Toast.Error("Vault request expired", "The request expired and was dismissed.")
+      } catch {}
+      return
+    }
+    vaultRequestForm.submitting = true
+    vaultRequestForm.action = "deny"
+    vaultRequestForm.error = ""
+    bump()
+    try {
+      const rpc = await completeVaultRequestRemote(pending, {
+        requestId: pending.requestId,
+        approved: false,
+        error: "Denied by user",
+      })
+      if (disposed) return
+      const accepted = rpc.ok && isRecord(rpc.data) && rpc.data.accepted === true
+      if (!accepted) {
+        const rawMessage = rpc.ok
+          ? "The server did not accept the response."
+          : rpc.message || "Could not reach the server."
+        if (vaultRequestForm.attempt === attempt) {
+          vaultRequestForm.submitting = false
+          vaultRequestForm.action = ""
+          vaultRequestForm.error = rawMessage
+          bump()
+        }
+        recordVaultErrorAudit({
+          ...auditMeta,
+          method: pending.method,
+          sessionId: pending.sessionID,
+          requestId: pending.requestId,
+          error: rawMessage,
+        })
+        try {
+          Toast.Error("Could not deny vault request", rawMessage)
+        } catch {}
+        return
+      }
+      removeVaultPending(pending.requestId)
+      appendVaultAudit({
+        at: Date.now(),
+        action: "deny",
+        ...auditMeta,
+        method: pending.method,
+        ok: true,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+      })
+      if (vaultRequestForm.attempt === attempt) {
+        clearVaultSecretEditor()
+        resetVaultRequestForm()
+        bump()
+        closeOpenDialog()
+        try {
+          Toast.Info("Vault request denied", "The bot was told the request was denied.")
+        } catch {}
+      }
+      bump()
+    } catch (caught) {
+      if (disposed) return
+      const message = describeError(caught)
+      if (vaultRequestForm.attempt === attempt) {
+        vaultRequestForm.submitting = false
+        vaultRequestForm.action = ""
+        vaultRequestForm.error = message
+        bump()
+        try {
+          Toast.Error("Could not deny vault request", message)
+        } catch {}
+      }
+      recordVaultErrorAudit({
+        ...auditMeta,
+        method: pending.method,
+        sessionId: pending.sessionID,
+        requestId: pending.requestId,
+        error: message,
+      })
+    }
+  }
+
+  // Vault UI -----------------------------------------------------------------------------------
+
+  function vaultKindOptions(): UiSelectOption[] {
+    return [
+      { value: "bearer", label: "Bearer token" },
+      { value: "basic", label: "Username & password (Basic auth)" },
+      { value: "header", label: "Custom header" },
+    ]
+  }
+
+  function vaultWarningBox(
+    key: string,
+    title: string,
+    text: string,
+    tone: "warning" | "danger" = "warning",
+  ): UiNode {
+    const danger = tone === "danger"
+    return ui.col(
+      {
+        key,
+        w: "full",
+        minW: 0,
+        gap: 2,
+        pad: 8,
+        radius: 8,
+        fill: danger ? "status-danger-bg" : "status-warning-bg",
+        border: danger ? "status-danger" : "status-warning",
+        borderWidth: 1,
+      },
+      [
+        ui.text(title, {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: danger ? "status-danger" : "status-warning",
+          wrap: true,
+        }),
+        text
+          ? ui.text(text, { key: "text", size: 11, color: "text-weak", wrap: true, shrink: true, minW: 0 })
+          : null,
+      ],
+    )
+  }
+
+  function buildVaultPendingRow(view: View, pending: VaultPending, now: number): UiNode {
+    const parsed = parseVaultUrl(pending.url)
+    const host = parsed ? parsed.hostname : "unknown host"
+    const path = parsed ? parsed.path.split("?")[0] : ""
+    const expired = now > pending.expiresAt
+    const target = `${host}${path && path !== "/" ? path : ""}`
+    return ui.col(
+      {
+        key: `vault-pending-${pending.requestId}`,
+        w: "full",
+        minW: 0,
+        gap: 6,
+        pad: 10,
+        radius: 8,
+        fill: "bg-weak",
+        border: expired ? "status-danger" : "border-base",
+        borderWidth: 1,
+      },
+      [
+        ui.row({ key: "top", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+          ui.icon("clock", {
+            key: "icon",
+            size: 13,
+            color: expired ? "status-danger" : "status-warning",
+            shrink: false,
+          }),
+          ui.text(pending.purpose, {
+            key: "purpose",
+            size: 12,
+            weight: "semibold",
+            color: "text-strong",
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            truncate: true,
+            help: pending.purpose,
+          }),
+          ui.badge({ key: "method", text: pending.method, variant: "accent", shrink: true, minW: 0 }),
+        ]),
+        ui.text(target, {
+          key: "target",
+          w: "full",
+          minW: 0,
+          size: 11,
+          color: "text-weak",
+          mono: true,
+          truncate: true,
+          help: pending.url,
+        }),
+        ui.row({ key: "bottom", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+          ui.text(`Session ${shortVaultSession(pending.sessionID)}`, {
+            key: "session",
+            size: 11,
+            color: "text-muted",
+            truncate: true,
+            shrink: true,
+            minW: 0,
+            help: pending.sessionID,
+          }),
+          pending.botId
+            ? ui.text(`Bot ${pending.botId}`, {
+                key: "bot",
+                size: 11,
+                color: "text-muted",
+                truncate: true,
+                shrink: true,
+                minW: 0,
+                help: pending.botId,
+              })
+            : null,
+          ui.badge({
+            key: "time",
+            text: expired ? "Expired" : formatVaultTimeLeft(pending.expiresAt, now),
+            variant: expired ? "danger" : "subtle",
+            shrink: true,
+            minW: 0,
+          }),
+          ui.button({
+            key: "review",
+            text: "Review",
+            icon: "lock",
+            variant: expired ? "neutral" : "primary",
+            size: "small",
+            shrink: true,
+            minW: 0,
+            onPress: view.Handler(() => openVaultRequestDialog(pending.requestId)),
+          }),
+        ]),
+      ],
+    )
+  }
+
+  function buildVaultPendingSection(view: View, pending: VaultPending[]): UiNode {
+    const now = Date.now()
+    const sorted = pending.slice().sort((a, b) => a.expiresAt - b.expiresAt)
+    return ui.col({ key: "pending-section", w: "full", minW: 0, gap: 6 }, [
+      ui.row({ key: "head", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+        ui.icon("clock", { key: "icon", size: 13, color: "status-warning", shrink: false }),
+        ui.text("Pending requests", {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          grow: 1,
+          shrink: true,
+          minW: 0,
+        }),
+        ui.badge({ key: "count", text: String(sorted.length), variant: "warning", shrink: true, minW: 0 }),
+      ]),
+      ...sorted.map((item) => buildVaultPendingRow(view, item, now)),
+    ])
+  }
+
+  function buildVaultCredentialRow(view: View, credential: VaultCredential): UiNode {
+    const deleting = vaultDeleting[credential.id] === true
+    const shownOrigins = credential.origins.slice(0, 6)
+    const extraOrigins = credential.origins.length - shownOrigins.length
+    const originNodes: (UiNode | null)[] = shownOrigins.map((origin) =>
+      ui.badge({
+        key: `origin-${origin}`,
+        text: origin,
+        variant: "subtle",
+        help: origin,
+        shrink: true,
+        minW: 0,
+        maxW: 260,
+      }),
+    )
+    if (extraOrigins > 0) {
+      originNodes.push(
+        ui.badge({
+          key: "origins-more",
+          text: `+${extraOrigins}`,
+          variant: "subtle",
+          help: credential.origins.slice(6).join(", "),
+          shrink: true,
+          minW: 0,
+        }),
+      )
+    }
+    const metaNodes: (UiNode | null)[] = []
+    if (credential.kind === "basic") {
+      metaNodes.push(
+        ui.text(`Username: ${credential.username || "—"}`, {
+          key: "username",
+          size: 11,
+          color: "text-muted",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          help: credential.username || "",
+        }),
+      )
+    }
+    if (credential.kind === "header") {
+      metaNodes.push(
+        ui.text(`Header: ${credential.headerName || "—"}`, {
+          key: "header",
+          size: 11,
+          color: "text-muted",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          mono: true,
+          help: credential.headerName || "",
+        }),
+      )
+    }
+    metaNodes.push(
+      ui.text(
+        credential.lastUsedAt
+          ? `Last used ${formatVaultRelativeTime(credential.lastUsedAt)}`
+          : "Never used",
+        {
+          key: "last-used",
+          size: 11,
+          color: "text-muted",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+        },
+      ),
+    )
+    return ui.col(
+      {
+        key: `vault-credential-${credential.id}`,
+        w: "full",
+        minW: 0,
+        gap: 6,
+        pad: 10,
+        radius: 8,
+        fill: "bg-weak",
+        border: "border-base",
+        borderWidth: 1,
+      },
+      [
+        ui.row({ key: "top", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+          ui.icon("lock", { key: "icon", size: 13, color: "accent", shrink: false }),
+          ui.text(credential.label, {
+            key: "label",
+            size: 13,
+            weight: "semibold",
+            color: "text-strong",
+            grow: 1,
+            shrink: true,
+            minW: 0,
+            truncate: true,
+            help: credential.label,
+          }),
+          ui.badge({
+            key: "kind",
+            text: vaultKindLabel(credential.kind),
+            variant: "accent",
+            shrink: true,
+            minW: 0,
+          }),
+          ui.button({
+            key: "edit",
+            text: "Edit",
+            icon: "edit",
+            variant: "ghost-muted",
+            size: "small",
+            shrink: true,
+            minW: 0,
+            disabled: deleting,
+            onPress: view.Handler(() => openVaultCredentialDialog(credential.id)),
+          }),
+          ui.button({
+            key: "delete",
+            text: deleting ? "Deleting…" : "Delete",
+            icon: "trash",
+            variant: "ghost-muted",
+            size: "small",
+            shrink: true,
+            minW: 0,
+            loading: deleting,
+            disabled: deleting,
+            onPress: view.Handler(() => {
+              void deleteVaultCredential(credential.id)
+            }),
+          }),
+        ]),
+        ui.row({ key: "origins", w: "full", align: "center", gap: 4, wrap: true, minW: 0 }, [
+          ui.text("Origins", { key: "origins-label", size: 11, color: "text-weak", shrink: true, minW: 0 }),
+          ...originNodes,
+        ]),
+        ui.row({ key: "meta", w: "full", align: "center", gap: 8, wrap: true, minW: 0 }, metaNodes),
+      ],
+    )
+  }
+
+  function buildVaultCredentialsSection(view: View, credentials: VaultCredential[]): UiNode {
+    const head = ui.row({ key: "head", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+      ui.icon("lock", { key: "icon", size: 13, color: "accent", shrink: false }),
+      ui.text("Credentials", {
+        key: "title",
+        size: 12,
+        weight: "semibold",
+        color: "text-strong",
+        grow: 1,
+        shrink: true,
+        minW: 0,
+      }),
+      ui.badge({
+        key: "count",
+        text: String(credentials.length),
+        variant: "subtle",
+        shrink: true,
+        minW: 0,
+      }),
+    ])
+    if (credentials.length === 0) {
+      return ui.col({ key: "credentials-section", w: "full", minW: 0, gap: 6 }, [
+        head,
+        ui.col(
+          {
+            key: "empty",
+            w: "full",
+            minW: 0,
+            gap: 6,
+            pad: 18,
+            radius: 10,
+            fill: "bg-weak",
+            border: "border-base",
+            borderWidth: 1,
+            align: "center",
+          },
+          [
+            ui.icon("lock", { key: "icon", size: 22, color: "icon-weaker" }),
+            ui.text("No credentials yet.", {
+              key: "title",
+              size: 13,
+              weight: "semibold",
+              color: "text-strong",
+            }),
+            ui.text(
+              "Add a credential for an origin your bot needs (for example https://api.example.com). Its secret is encrypted in your OS keyring and never shown again after saving. Bots only receive the sanitized HTTP response after you approve each request — never the secret.",
+              {
+                key: "text",
+                size: 12,
+                color: "text-weak",
+                wrap: true,
+                textAlign: "center",
+              },
+            ),
+          ],
+        ),
+      ])
+    }
+    return ui.col({ key: "credentials-section", w: "full", minW: 0, gap: 6 }, [
+      head,
+      ...credentials.map((credential) => buildVaultCredentialRow(view, credential)),
+    ])
+  }
+
+  function buildVaultPanel(view: View, props?: PanelProps, inDialog = false): UiNode {
+    const keyringAvailable = vaultSecretsAvailable()
+    const state = readVaultState()
+    const pending = readVaultPending()
+    const subtitle = `Encrypted credentials for your bots${state.credentials.length > 0 ? ` · ${state.credentials.length}` : ""}`
+    const newCredentialButton = ui.button({
+      key: "new",
+      text: "New credential",
+      icon: "plus",
+      variant: "primary",
+      size: "small",
+      shrink: true,
+      minW: 0,
+      disabled: !keyringAvailable,
+      help: keyringAvailable
+        ? "Add a credential to the vault"
+        : "OS keyring unavailable — vault disabled (fail-closed)",
+      onPress: view.Handler(() => openVaultCredentialDialog()),
+    })
+    const keyringStatus = keyringAvailable
+      ? ui.row({ key: "keyring", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+          ui.badge({
+            key: "status",
+            text: "OS keyring available",
+            variant: "success",
+            icon: "lock",
+            shrink: true,
+            minW: 0,
+            help: "Secrets are encrypted by the OS keyring (Keychain, Credential Manager or Secret Service).",
+          }),
+          ui.text("Secrets stay in the OS keyring; bots never see them.", {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            grow: 1,
+            shrink: true,
+            minW: 0,
+          }),
+        ])
+      : vaultWarningBox(
+          "keyring-warning",
+          "OS keyring unavailable — vault disabled (fail-closed)",
+          "Credentials cannot be saved, read or used without the OS keyring. Nothing falls back to plaintext storage.",
+          "danger",
+        )
+    const header = inDialog
+      ? ui.col({ key: "head", w: "full", minW: 0, gap: 6, pb: 8 }, [
+          ui.dialogHeader({
+            key: "dialog-header",
+            title: "Vault",
+            description: "Manage encrypted credentials for your bots.",
+          }),
+          ui.col({ key: "head-content", w: "full", minW: 0, gap: 6, px: 16 }, [
+            ui.row({ key: "head-row", w: "full", align: "center", gap: 8, wrap: true, minW: 0, justify: "end" }, [
+              newCredentialButton,
+            ]),
+            keyringStatus,
+          ]),
+        ])
+      : ui.col(
+          { key: "head", w: "full", minW: 0, gap: 6, px: 14, pt: 12, pb: 8 },
+          [
+            ui.row({ key: "head-row", w: "full", align: "center", gap: 8, wrap: true, minW: 0 }, [
+              ui.box(
+                {
+                  key: "brand",
+                  w: 32,
+                  h: 32,
+                  radius: 16,
+                  fill: "bg-weak",
+                  border: "border-base",
+                  borderWidth: 1,
+                  center: true,
+                  align: "center",
+                  justify: "center",
+                  shrink: false,
+                },
+                [
+                  ui.icon("lock", {
+                    key: "glyph",
+                    size: 17,
+                    color: keyringAvailable ? "accent" : "status-warning",
+                  }),
+                ],
+              ),
+              ui.col({ key: "titles", gap: 1, grow: 1, shrink: true, minW: 0 }, [
+                ui.text("Vault", {
+                  key: "title",
+                  size: 15,
+                  weight: "semibold",
+                  color: "text-strong",
+                  shrink: true,
+                  minW: 0,
+                }),
+                ui.text(subtitle, {
+                  key: "sub",
+                  size: 11,
+                  color: "text-weak",
+                  truncate: true,
+                  shrink: true,
+                  minW: 0,
+                }),
+              ]),
+              newCredentialButton,
+            ]),
+            keyringStatus,
+          ],
+        )
+    const body: (UiNode | null)[] = []
+    if (pending.length > 0) body.push(buildVaultPendingSection(view, pending))
+    body.push(buildVaultCredentialsSection(view, state.credentials))
+    return ui.col(
+      {
+        key: inDialog ? "opencode-bot-vault-dialog" : "opencode-bot-vault-panel",
+        w: "full",
+        h: "full",
+        minW: 0,
+        fill: "bg-base",
+        gap: 0,
+      },
+      [
+        header,
+        ui.col(
+          {
+            key: "body",
+            w: "full",
+            minW: 0,
+            grow: 1,
+            shrink: true,
+            minH: 0,
+            gap: 12,
+            px: inDialog ? 16 : 14,
+            pt: 4,
+            pb: 14,
+            scrollY: true,
+          },
+          body,
+        ),
+      ],
+    )
+  }
+
+  function vaultPanelVersion(width: number | string): string {
+    return [
+      "vault-panel",
+      String(changed.Version()),
+      String(vaultStore.Version()),
+      String(vaultPending.Version()),
+      String(width),
+      vaultSecretsAvailable() ? "1" : "0",
+    ].join("|")
+  }
+
+  function renderVaultPanel(view: View, props: PanelProps): UiNode | null {
+    try {
+      const width = typeof props.width === "number" ? props.width : 0
+      const key = `opencode-bot.vault.${props.sessionId || "all"}`
+      return view.Memo(key, vaultPanelVersion(width), () => buildVaultPanel(view, props))
+    } catch {
+      return null
+    }
+  }
+
+  function renderVaultDialog(view: View): UiNode | null {
+    try {
+      return view.Memo("opencode-bot.vault.dialog", vaultPanelVersion("dialog"), () =>
+        buildVaultPanel(view, undefined, true),
+      )
+    } catch {
+      return null
+    }
+  }
+
+  // Vault credential dialog --------------------------------------------------------------------
+
+  function buildVaultCredentialDialog(view: View): UiNode {
+    const form = vaultCredentialForm
+    const editing = form.mode === "edit"
+    const keyringAvailable = vaultSecretsAvailable()
+    const fieldDisabled = form.submitting || !keyringAvailable
+    const credentials = readVaultState().credentials
+    const editingCredential = editing ? credentials.find((item) => item.id === form.credentialId) : undefined
+    if (!editingCredential && editing) {
+      // Nothing to prefill; the dialog shows a clear missing state below.
+    }
+    const fields: (UiNode | null)[] = []
+    if (editing && !editingCredential) {
+      fields.push(
+        vaultWarningBox(
+          "missing",
+          "This credential no longer exists",
+          "It may have been deleted in another window. Close this dialog and try again.",
+          "danger",
+        ),
+      )
+    }
+    if (!keyringAvailable) {
+      fields.push(
+        vaultWarningBox(
+          "keyring-warning",
+          "OS keyring unavailable — vault disabled (fail-closed)",
+          "Saving is disabled. Credentials never fall back to plaintext storage.",
+          "danger",
+        ),
+      )
+    }
+    fields.push(
+      ui.col({ key: "field-label", w: "full", minW: 0, gap: 4 }, [
+        ui.text("Label", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.field({
+          key: "input",
+          w: "full",
+          shrink: true,
+          minW: 0,
+          editor: vaultLabelEditor,
+          placeholder: "e.g. GitHub API",
+          disabled: fieldDisabled,
+          invalid: form.labelInvalid,
+          onSubmit: view.Handler(() => {
+            void submitVaultCredential()
+          }),
+        }),
+      ]),
+    )
+    fields.push(
+      ui.col({ key: "field-kind", w: "full", minW: 0, gap: 4 }, [
+        ui.text("Kind", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.select({
+          key: "select",
+          w: "full",
+          shrink: true,
+          minW: 0,
+          label: "Kind",
+          value: form.kind,
+          options: vaultKindOptions(),
+          disabled: fieldDisabled,
+          onChange: view.Handler((event) => {
+            setVaultCredentialKind(typeof event.value === "string" ? event.value : "")
+          }),
+        }),
+      ]),
+    )
+    fields.push(
+      ui.col({ key: "field-origins", w: "full", minW: 0, gap: 4 }, [
+        ui.text("Allowed origins (https://host[:port], comma-separated)", {
+          key: "label",
+          size: 12,
+          weight: "medium",
+          color: "text-weak",
+        }),
+        ui.field({
+          key: "input",
+          w: "full",
+          shrink: true,
+          minW: 0,
+          editor: vaultOriginsEditor,
+          placeholder: "https://api.example.com, https://login.example.com:8443",
+          mono: true,
+          disabled: fieldDisabled,
+          invalid: form.originsInvalid,
+          onSubmit: view.Handler(() => {
+            void submitVaultCredential()
+          }),
+        }),
+        ui.text(
+          "Exact origins only: http:// or https://, host and optional port. Paths, queries, wildcards and credentials are not allowed.",
+          {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          },
+        ),
+      ]),
+    )
+    if (form.kind === "basic") {
+      fields.push(
+        ui.col({ key: "field-user", w: "full", minW: 0, gap: 4 }, [
+          ui.text("Username", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+          ui.field({
+            key: "input",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            editor: vaultUserEditor,
+            placeholder: "Username",
+            disabled: fieldDisabled,
+            invalid: form.userInvalid,
+            onSubmit: view.Handler(() => {
+              void submitVaultCredential()
+            }),
+          }),
+          ui.text("Sent as HTTP Basic auth: Authorization: Basic base64(username:password). The username is stored as metadata; the password stays in the keyring.", {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          }),
+        ]),
+      )
+    }
+    if (form.kind === "header") {
+      fields.push(
+        ui.col({ key: "field-header", w: "full", minW: 0, gap: 4 }, [
+          ui.text("Header name", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+          ui.field({
+            key: "input",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            editor: vaultHeaderEditor,
+            placeholder: "X-API-Key",
+            mono: true,
+            disabled: fieldDisabled,
+            invalid: form.headerInvalid,
+            onSubmit: view.Handler(() => {
+              void submitVaultCredential()
+            }),
+          }),
+          ui.text("The secret is sent as this header. Authorization, Cookie, Host and similar headers are not allowed.", {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          }),
+        ]),
+      )
+    }
+    fields.push(
+      ui.col({ key: "field-secret", w: "full", minW: 0, gap: 4 }, [
+        ui.text(
+          editing
+            ? form.kind === "basic"
+              ? "Password (leave blank to keep the current password)"
+              : "Secret (leave blank to keep the current secret)"
+            : form.kind === "basic"
+              ? "Password"
+              : "Secret",
+          {
+            key: "label",
+            size: 12,
+            weight: "medium",
+            color: "text-weak",
+          },
+        ),
+        ui.field({
+          key: "input",
+          w: "full",
+          shrink: true,
+          minW: 0,
+          editor: vaultSecretEditor,
+          secure: true,
+          placeholder: editing
+            ? form.kind === "basic"
+              ? "Leave blank to keep the current password"
+              : "Leave blank to keep the current secret"
+            : form.kind === "basic"
+              ? "Paste password"
+              : "Paste secret",
+          disabled: fieldDisabled,
+          invalid: form.secretInvalid,
+          onSubmit: view.Handler(() => {
+            void submitVaultCredential()
+          }),
+        }),
+        ui.text(
+          editing
+            ? form.kind === "basic"
+              ? "The current password is never displayed. Leave blank to keep it, or type a new password to replace it."
+              : "The current secret is never displayed. Leave blank to keep it, or type a new secret to replace it."
+            : form.kind === "basic"
+              ? "The password is encrypted in your OS keyring (max 2560 UTF-8 bytes). It is never shown again after saving."
+              : "Encrypted in your OS keyring (max 2560 UTF-8 bytes). It is never shown again after saving.",
+          {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          },
+        ),
+      ]),
+    )
+    if (form.error) {
+      fields.push(
+        ui.text(form.error, {
+          key: "error",
+          size: 12,
+          color: "status-danger",
+          wrap: true,
+          shrink: true,
+          minW: 0,
+          role: "alert",
+        }),
+      )
+    }
+    const canSave = !form.submitting && keyringAvailable && (!editing || editingCredential !== undefined)
+    return ui.col({ key: "opencode-bot-vault-credential-dialog", w: "full", minW: 0, gap: 0, fill: "bg-base" }, [
+      ui.dialogHeader({
+        key: "header",
+        title: "Vault credential",
+        description:
+          editing && !editingCredential
+            ? "This credential no longer exists."
+            : editingCredential
+              ? `Update ${editingCredential.label}. Leave the secret blank to keep the current one.`
+              : "Store a credential encrypted in your OS keyring. Bots never see the secret.",
+      }),
+      ui.col({ key: "form", w: "full", minW: 0, gap: 12, px: 16, pt: 4, pb: 8 }, fields),
+      ui.row(
+        {
+          key: "footer",
+          w: "full",
+          minW: 0,
+          px: 16,
+          py: 12,
+          justify: "end",
+          align: "center",
+          gap: 8,
+          wrap: true,
+          shrink: false,
+        },
+        [
+          ui.button({
+            key: "cancel",
+            text: "Cancel",
+            variant: "neutral",
+            shrink: true,
+            minW: 0,
+            disabled: form.submitting,
+            onPress: view.Handler(() => closeVaultCredentialDialog()),
+          }),
+          ui.button({
+            key: "save",
+            text: editing ? "Save changes" : "Save credential",
+            icon: "circle-check",
+            variant: "primary",
+            shrink: true,
+            minW: 0,
+            loading: form.submitting,
+            disabled: !canSave,
+            onPress: view.Handler(() => {
+              void submitVaultCredential()
+            }),
+          }),
+        ],
+      ),
+    ])
+  }
+
+  function renderVaultCredentialDialog(view: View): UiNode | null {
+    try {
+      const form = vaultCredentialForm
+      const version = [
+        "vault-credential-dialog",
+        String(changed.Version()),
+        String(vaultStore.Version()),
+        vaultSecretsAvailable() ? "1" : "0",
+        String(form.attempt),
+        form.mode,
+        form.credentialId,
+        form.kind,
+        form.submitting ? "1" : "0",
+        form.error,
+        form.labelInvalid ? "1" : "0",
+        form.originsInvalid ? "1" : "0",
+        form.userInvalid ? "1" : "0",
+        form.headerInvalid ? "1" : "0",
+        form.secretInvalid ? "1" : "0",
+        String(vaultLabelEditor.Version()),
+        String(vaultOriginsEditor.Version()),
+        String(vaultUserEditor.Version()),
+        String(vaultHeaderEditor.Version()),
+      ].join("|")
+      return view.Memo("opencode-bot.vault.credential.dialog", version, () => buildVaultCredentialDialog(view))
+    } catch {
+      return null
+    }
+  }
+
+  // Vault request dialog -----------------------------------------------------------------------
+
+  function buildVaultRequestDialog(view: View): UiNode {
+    const form = vaultRequestForm
+    const pending = readVaultPending().find((item) => item.requestId === form.requestId)
+    const header = ui.dialogHeader({
+      key: "header",
+      title: "Vault request",
+      description: pending
+        ? "A bot is asking to use a credential for an HTTP request. Review it before approving."
+        : "This vault request is no longer available.",
+    })
+    if (!pending) {
+      return ui.col(
+        { key: "opencode-bot-vault-request-dialog", w: "full", minW: 0, gap: 0, fill: "bg-base" },
+        [
+          header,
+          ui.col({ key: "body", w: "full", minW: 0, gap: 10, px: 16, pt: 4, pb: 8 }, [
+            vaultWarningBox(
+              "missing",
+              "Request expired or unavailable",
+              "This vault request is no longer available. It may have expired or already been handled.",
+            ),
+            form.error
+              ? ui.text(form.error, {
+                  key: "error",
+                  size: 12,
+                  color: "status-danger",
+                  wrap: true,
+                  shrink: true,
+                  minW: 0,
+                  role: "alert",
+                })
+              : null,
+          ]),
+          ui.row(
+            {
+              key: "footer",
+              w: "full",
+              minW: 0,
+              px: 16,
+              py: 12,
+              justify: "end",
+              align: "center",
+              gap: 8,
+              wrap: true,
+              shrink: false,
+            },
+            [
+              ui.button({
+                key: "dismiss",
+                text: "Dismiss",
+                variant: "neutral",
+                shrink: true,
+                minW: 0,
+                onPress: view.Handler(() => closeVaultRequestDialog()),
+              }),
+            ],
+          ),
+        ],
+      )
+    }
+    const parsed = parseVaultUrl(pending.url)
+    const host = parsed ? parsed.hostname : ""
+    const origin = parsed ? parsed.origin : ""
+    const now = Date.now()
+    const expired = now > pending.expiresAt
+    const keyringAvailable = vaultSecretsAvailable()
+    const httpAvailable = vaultHttpAvailable()
+    const credentials = readVaultState().credentials
+    const originCredentials = origin
+      ? credentials.filter((item) => isVaultOriginAllowed(item, origin))
+      : []
+    const options: UiSelectOption[] = originCredentials.map((item) => ({
+      value: item.id,
+      label: `${item.label} · ${vaultKindLabel(item.kind)} · ${item.origins.join(", ")}`,
+    }))
+    options.push({
+      value: VAULT_NEW_CREDENTIAL,
+      label: `New credential for ${origin || "this origin"}…`,
+    })
+    let effectiveChoice = form.choice
+    if (
+      effectiveChoice !== VAULT_NEW_CREDENTIAL &&
+      !originCredentials.some((item) => item.id === effectiveChoice)
+    ) {
+      effectiveChoice = defaultVaultChoice(pending, credentials)
+    }
+    const selectedCredential =
+      effectiveChoice === VAULT_NEW_CREDENTIAL
+        ? null
+        : originCredentials.find((item) => item.id === effectiveChoice) || null
+    const showNew = effectiveChoice === VAULT_NEW_CREDENTIAL
+    const sanitizedHeaders = sanitizeVaultRequestHeaders(pending.headers) || {}
+    const headerPreviewText = Object.keys(sanitizedHeaders)
+      .map((name) => `${name}: ${sanitizedHeaders[name]}`)
+      .join("\n")
+    const headerPreview = boundedVaultPreview(headerPreviewText)
+    const bodyPreview = boundedVaultPreview(typeof pending.body === "string" ? pending.body : "")
+    const details: (UiNode | null)[] = [
+      ui.text(pending.purpose, {
+        key: "purpose",
+        w: "full",
+        minW: 0,
+        size: 13,
+        weight: "semibold",
+        color: "text-strong",
+        wrap: true,
+        help: pending.purpose,
+      }),
+      ui.row({ key: "request-line", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+        ui.badge({ key: "method", text: pending.method, variant: "accent", shrink: true, minW: 0 }),
+        ui.text(pending.url, {
+          key: "url",
+          size: 11,
+          color: "text-base",
+          mono: true,
+          wrap: true,
+          selectable: true,
+          grow: 1,
+          shrink: true,
+          minW: 0,
+          help: pending.url,
+        }),
+      ]),
+      ui.row({ key: "meta", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+        ui.badge({
+          key: "host",
+          text: host || "unknown host",
+          variant: "subtle",
+          icon: "lock",
+          shrink: true,
+          minW: 0,
+          help: origin ? `Target origin: ${origin}` : "Target origin",
+        }),
+        ui.text(`Session ${shortVaultSession(pending.sessionID)}`, {
+          key: "session",
+          size: 11,
+          color: "text-weak",
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          help: pending.sessionID,
+        }),
+        pending.botId
+          ? ui.text(`Bot ${pending.botId}`, {
+              key: "bot",
+              size: 11,
+              color: "text-weak",
+              truncate: true,
+              shrink: true,
+              minW: 0,
+              help: pending.botId,
+            })
+          : null,
+        ui.badge({
+          key: "time",
+          text: expired ? "Expired" : formatVaultTimeLeft(pending.expiresAt, now),
+          variant: expired ? "danger" : "subtle",
+          shrink: true,
+          minW: 0,
+        }),
+      ]),
+    ]
+    if (pending.credential) {
+      details.push(
+        ui.text(`Credential hint: ${pending.credential}`, {
+          key: "hint",
+          w: "full",
+          minW: 0,
+          size: 11,
+          color: "text-weak",
+          wrap: true,
+          help: pending.credential,
+        }),
+      )
+    }
+    if (headerPreview) {
+      details.push(
+        ui.col({ key: "headers-preview", w: "full", minW: 0, gap: 2 }, [
+          ui.text("Extra headers", { key: "label", size: 11, weight: "medium", color: "text-weak" }),
+          ui.text(headerPreview, {
+            key: "value",
+            w: "full",
+            minW: 0,
+            size: 11,
+            color: "text-base",
+            mono: true,
+            wrap: true,
+            selectable: true,
+          }),
+        ]),
+      )
+    } else {
+      details.push(
+        ui.col({ key: "headers-preview", w: "full", minW: 0, gap: 2 }, [
+          ui.text("Extra headers", { key: "label", size: 11, weight: "medium", color: "text-weak" }),
+          ui.text("No extra headers", { key: "empty", size: 11, color: "text-muted" }),
+        ]),
+      )
+    }
+    if (bodyPreview) {
+      details.push(
+        ui.col({ key: "body-preview", w: "full", minW: 0, gap: 2 }, [
+          ui.text("Body", { key: "label", size: 11, weight: "medium", color: "text-weak" }),
+          ui.text(bodyPreview, {
+            key: "value",
+            w: "full",
+            minW: 0,
+            size: 11,
+            color: "text-base",
+            mono: true,
+            wrap: true,
+            selectable: true,
+          }),
+        ]),
+      )
+    } else {
+      details.push(
+        ui.col({ key: "body-preview", w: "full", minW: 0, gap: 2 }, [
+          ui.text("Body", { key: "label", size: 11, weight: "medium", color: "text-weak" }),
+          ui.text("No body", { key: "empty", size: 11, color: "text-muted" }),
+        ]),
+      )
+    }
+    const fields: (UiNode | null)[] = []
+    if (expired) {
+      fields.push(
+        vaultWarningBox(
+          "expired",
+          "This request has expired",
+          "It can no longer be approved. Dismiss it to remove it from the vault list.",
+          "danger",
+        ),
+      )
+    }
+    if (!keyringAvailable) {
+      fields.push(
+        vaultWarningBox(
+          "keyring-warning",
+          "OS keyring unavailable — vault disabled (fail-closed)",
+          "Credentials cannot be read or saved, so this request cannot be approved.",
+          "danger",
+        ),
+      )
+    }
+    if (!httpAvailable) {
+      fields.push(
+        vaultWarningBox(
+          "http-warning",
+          "HTTP networking is unavailable",
+          "Requests cannot be sent without the Desktop network capability.",
+          "danger",
+        ),
+      )
+    }
+    const disabled = form.submitting || expired || !keyringAvailable || !httpAvailable
+    const credentialFields: (UiNode | null)[] = [
+      ui.col({ key: "field-credential", w: "full", minW: 0, gap: 4 }, [
+        ui.text("Credential", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+        ui.select({
+          key: "select",
+          w: "full",
+          shrink: true,
+          minW: 0,
+          label: "Credential",
+          value: effectiveChoice,
+          placeholder: "Select a credential",
+          options,
+          disabled,
+          onChange: view.Handler((event) => {
+            setVaultRequestChoice(typeof event.value === "string" ? event.value : "")
+          }),
+        }),
+        ui.text(
+          originCredentials.length > 0
+            ? `Only credentials allowed for ${origin || host} are listed.`
+            : `No saved credential is allowed for ${origin || host}. Create one below.`,
+          {
+            key: "hint",
+            size: 11,
+            color: "text-muted",
+            wrap: true,
+            shrink: true,
+            minW: 0,
+          },
+        ),
+      ]),
+    ]
+    if (selectedCredential) {
+      credentialFields.push(
+        ui.col(
+          {
+            key: "credential-summary",
+            w: "full",
+            minW: 0,
+            gap: 4,
+            pad: 8,
+            radius: 8,
+            fill: "bg-weak",
+            border: "border-base",
+            borderWidth: 1,
+          },
+          [
+            ui.row({ key: "top", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, [
+              ui.badge({
+                key: "kind",
+                text: vaultKindLabel(selectedCredential.kind),
+                variant: "accent",
+                shrink: true,
+                minW: 0,
+              }),
+              ui.text(selectedCredential.label, {
+                key: "label",
+                size: 12,
+                weight: "semibold",
+                color: "text-strong",
+                grow: 1,
+                shrink: true,
+                minW: 0,
+                truncate: true,
+                help: selectedCredential.label,
+              }),
+            ]),
+            ui.text(`Allowed origins: ${selectedCredential.origins.join(", ")}`, {
+              key: "origins",
+              size: 11,
+              color: "text-weak",
+              wrap: true,
+              help: selectedCredential.origins.join(", "),
+            }),
+            selectedCredential.kind === "basic"
+              ? ui.text(`Username: ${selectedCredential.username || "—"}`, {
+                  key: "username",
+                  size: 11,
+                  color: "text-muted",
+                  wrap: true,
+                })
+              : null,
+            selectedCredential.kind === "header"
+              ? ui.text(`Header: ${selectedCredential.headerName || "—"}`, {
+                  key: "header-name",
+                  size: 11,
+                  color: "text-muted",
+                  wrap: true,
+                })
+              : null,
+            ui.text("The secret stays in the OS keyring and is only read after you approve.", {
+              key: "secret-note",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+            }),
+          ],
+        ),
+      )
+    }
+    if (showNew) {
+      credentialFields.push(
+        vaultWarningBox(
+          "new-credential-note",
+          "New credential",
+          `This credential will be saved to the OS keyring before the request is sent. Its allowed origins must include ${origin || host}.`,
+        ),
+      )
+      credentialFields.push(
+        ui.col({ key: "field-label", w: "full", minW: 0, gap: 4 }, [
+          ui.text("Label", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+          ui.field({
+            key: "input",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            editor: vaultLabelEditor,
+            placeholder: "e.g. GitHub API",
+            disabled,
+            invalid: form.labelInvalid,
+          }),
+        ]),
+      )
+      credentialFields.push(
+        ui.col({ key: "field-kind", w: "full", minW: 0, gap: 4 }, [
+          ui.text("Kind", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+          ui.select({
+            key: "select",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            label: "Kind",
+            value: form.kind,
+            options: vaultKindOptions(),
+            disabled,
+            onChange: view.Handler((event) => {
+              setVaultRequestKind(typeof event.value === "string" ? event.value : "")
+            }),
+          }),
+        ]),
+      )
+      credentialFields.push(
+        ui.col({ key: "field-origins", w: "full", minW: 0, gap: 4 }, [
+          ui.text("Allowed origins (https://host[:port], comma-separated)", {
+            key: "label",
+            size: 12,
+            weight: "medium",
+            color: "text-weak",
+          }),
+          ui.field({
+            key: "input",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            editor: vaultOriginsEditor,
+            placeholder: origin || "https://api.example.com",
+            mono: true,
+            disabled,
+            invalid: form.originsInvalid,
+          }),
+          ui.text(
+            `Must include ${origin || "the request origin"}. Exact origins only: http:// or https://, host and optional port; no paths, queries, wildcards or credentials.`,
+            {
+              key: "hint",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+              shrink: true,
+              minW: 0,
+            },
+          ),
+        ]),
+      )
+      if (form.kind === "basic") {
+        credentialFields.push(
+          ui.col({ key: "field-user", w: "full", minW: 0, gap: 4 }, [
+            ui.text("Username", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+            ui.field({
+              key: "input",
+              w: "full",
+              shrink: true,
+              minW: 0,
+              editor: vaultUserEditor,
+              placeholder: "Username",
+              disabled,
+              invalid: form.userInvalid,
+            }),
+            ui.text("Sent as HTTP Basic auth: Authorization: Basic base64(username:password). The username is stored as metadata; the password stays in the keyring.", {
+              key: "hint",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+              shrink: true,
+              minW: 0,
+            }),
+          ]),
+        )
+      }
+      if (form.kind === "header") {
+        credentialFields.push(
+          ui.col({ key: "field-header", w: "full", minW: 0, gap: 4 }, [
+            ui.text("Header name", { key: "label", size: 12, weight: "medium", color: "text-weak" }),
+            ui.field({
+              key: "input",
+              w: "full",
+              shrink: true,
+              minW: 0,
+              editor: vaultHeaderEditor,
+              placeholder: "X-API-Key",
+              mono: true,
+              disabled,
+              invalid: form.headerInvalid,
+            }),
+            ui.text("The secret is sent as this header. Authorization, Cookie, Host and similar headers are not allowed.", {
+              key: "hint",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+              shrink: true,
+              minW: 0,
+            }),
+          ]),
+        )
+      }
+      credentialFields.push(
+        ui.col({ key: "field-secret", w: "full", minW: 0, gap: 4 }, [
+          ui.text(form.kind === "basic" ? "Password" : "Secret", {
+            key: "label",
+            size: 12,
+            weight: "medium",
+            color: "text-weak",
+          }),
+          ui.field({
+            key: "input",
+            w: "full",
+            shrink: true,
+            minW: 0,
+            editor: vaultSecretEditor,
+            secure: true,
+            placeholder: form.kind === "basic" ? "Paste password" : "Paste secret",
+            disabled,
+            invalid: form.secretInvalid,
+          }),
+          ui.text(
+            form.kind === "basic"
+              ? "The password is encrypted in your OS keyring (max 2560 UTF-8 bytes). It is never shown again after saving."
+              : "Encrypted in your OS keyring (max 2560 UTF-8 bytes). It is never shown again after saving.",
+            {
+              key: "hint",
+              size: 11,
+              color: "text-muted",
+              wrap: true,
+              shrink: true,
+              minW: 0,
+            },
+          ),
+        ]),
+      )
+    }
+    const canApprove =
+      !form.submitting && !expired && keyringAvailable && httpAvailable && effectiveChoice.length > 0
+    const busyApprove = form.submitting && form.action === "approve"
+    const busyDeny = form.submitting && form.action === "deny"
+    return ui.col(
+      { key: "opencode-bot-vault-request-dialog", w: "full", minW: 0, gap: 0, fill: "bg-base" },
+      [
+        header,
+        ui.col({ key: "body", w: "full", minW: 0, gap: 10, px: 16, pt: 4, pb: 8 }, [
+          ui.col(
+            {
+              key: "details",
+              w: "full",
+              minW: 0,
+              gap: 6,
+              pad: 10,
+              radius: 8,
+              fill: "bg-weak",
+              border: "border-base",
+              borderWidth: 1,
+            },
+            details,
+          ),
+          ...fields,
+          ui.col({ key: "credential-choice", w: "full", minW: 0, gap: 8 }, credentialFields),
+          form.error
+            ? ui.text(form.error, {
+                key: "error",
+                size: 12,
+                color: "status-danger",
+                wrap: true,
+                shrink: true,
+                minW: 0,
+                role: "alert",
+              })
+            : null,
+        ]),
+        ui.row(
+          {
+            key: "footer",
+            w: "full",
+            minW: 0,
+            px: 16,
+            py: 12,
+            justify: "end",
+            align: "center",
+            gap: 8,
+            wrap: true,
+            shrink: false,
+          },
+          [
+            ui.button({
+              key: "deny",
+              text: expired ? "Dismiss" : "Deny",
+              variant: "neutral",
+              shrink: true,
+              minW: 0,
+              loading: busyDeny,
+              disabled: form.submitting,
+              onPress: view.Handler(() => {
+                void denyVaultRequest()
+              }),
+            }),
+            ui.button({
+              key: "approve",
+              text: "Approve & send",
+              icon: "circle-check",
+              variant: "primary",
+              shrink: true,
+              minW: 0,
+              loading: busyApprove,
+              disabled: !canApprove,
+              onPress: view.Handler(() => {
+                void approveVaultRequest()
+              }),
+            }),
+          ],
+        ),
+      ],
+    )
+  }
+
+  function renderVaultRequestDialog(view: View): UiNode | null {
+    try {
+      const form = vaultRequestForm
+      const version = [
+        "vault-request-dialog",
+        String(changed.Version()),
+        String(vaultPending.Version()),
+        String(vaultStore.Version()),
+        vaultSecretsAvailable() ? "1" : "0",
+        vaultHttpAvailable() ? "1" : "0",
+        String(form.attempt),
+        form.requestId,
+        form.choice,
+        form.kind,
+        form.submitting ? "1" : "0",
+        form.action,
+        form.error,
+        form.labelInvalid ? "1" : "0",
+        form.originsInvalid ? "1" : "0",
+        form.userInvalid ? "1" : "0",
+        form.headerInvalid ? "1" : "0",
+        form.secretInvalid ? "1" : "0",
+        String(vaultLabelEditor.Version()),
+        String(vaultOriginsEditor.Version()),
+        String(vaultUserEditor.Version()),
+        String(vaultHeaderEditor.Version()),
+      ].join("|")
+      return view.Memo("opencode-bot.vault.request.dialog", version, () => buildVaultRequestDialog(view))
+    } catch {
+      return null
+    }
+  }
+
+  // Vault composer slot ------------------------------------------------------------------------
+
+  function vaultPendingMatchesComposer(pending: VaultPending, props: ComposerBeforeSlotProps): boolean {
+    const sessionId = typeof props.sessionId === "string" ? props.sessionId : ""
+    if (!sessionId || pending.sessionID !== sessionId) return false
+    const server = typeof props.server === "string" ? props.server : ""
+    if (server && pending.serverId !== server) return false
+    return true
+  }
+
+  function buildVaultRequestSlot(view: View, matches: VaultPending[]): UiNode {
+    const now = Date.now()
+    const first = matches[0]
+    const parsed = parseVaultUrl(first.url)
+    const host = parsed ? parsed.hostname : ""
+    const expired = now > first.expiresAt
+    const extra = matches.length - 1
+    const hints: (UiNode | null)[] = []
+    if (expired) {
+      hints.push(ui.text("Expired", { key: "expired", size: 11, color: "status-danger", shrink: true, minW: 0 }))
+    } else {
+      hints.push(
+        ui.text(formatVaultTimeLeft(first.expiresAt, now), {
+          key: "time",
+          size: 11,
+          color: "text-muted",
+          shrink: true,
+          minW: 0,
+        }),
+      )
+    }
+    if (extra > 0) {
+      hints.push(
+        ui.text(`+${extra} more request${extra === 1 ? "" : "s"}`, {
+          key: "more",
+          size: 11,
+          color: "text-weak",
+          shrink: true,
+          minW: 0,
+        }),
+      )
+    }
+    return ui.row(
+      {
+        key: "opencode-bot-vault-request-slot",
+        w: "full",
+        minW: 0,
+        align: "center",
+        gap: 8,
+        pad: 8,
+        radius: 8,
+        fill: "bg-weak",
+        border: expired ? "status-danger" : "accent",
+        borderWidth: 1,
+        wrap: true,
+      },
+      [
+        ui.box(
+          {
+            key: "badge",
+            w: 28,
+            h: 28,
+            radius: 14,
+            fill: "bg-base",
+            border: "border-base",
+            borderWidth: 1,
+            center: true,
+            align: "center",
+            justify: "center",
+            shrink: false,
+          },
+          [ui.icon("lock", { key: "glyph", size: 14, color: expired ? "status-danger" : "accent" })],
+        ),
+        ui.col({ key: "titles", gap: 2, grow: 1, shrink: true, minW: 120 }, [
+          ui.row({ key: "title-row", w: "full", align: "center", gap: 5, wrap: true, minW: 0 }, [
+            ui.text("Vault request", { key: "title", size: 12, weight: "semibold", color: "text-strong", shrink: true, minW: 0 }),
+            ui.badge({ key: "method", text: first.method, variant: "subtle", shrink: true, minW: 0 }),
+            ui.text(host || "unknown host", {
+              key: "host",
+              size: 11,
+              color: "text-weak",
+              truncate: true,
+              shrink: true,
+              minW: 0,
+              help: first.url,
+              mono: true,
+            }),
+          ]),
+          ui.text(first.purpose, {
+            key: "purpose",
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            shrink: true,
+            minW: 0,
+            help: first.purpose,
+          }),
+          ui.row({ key: "hints", w: "full", align: "center", gap: 6, wrap: true, minW: 0 }, hints),
+        ]),
+        ui.button({
+          key: "review",
+          text: "Review",
+          icon: "lock",
+          variant: expired ? "neutral" : "primary",
+          size: "small",
+          shrink: true,
+          minW: 0,
+          help: "Review this vault request",
+          onPress: view.Handler(() => openVaultRequestDialog(first.requestId)),
+        }),
+      ],
+    )
+  }
+
+  function renderVaultRequestSlot(view: View, props: ComposerBeforeSlotProps): UiNode | null {
+    try {
+      const sessionId = typeof props.sessionId === "string" ? props.sessionId : ""
+      const server = typeof props.server === "string" ? props.server : ""
+      const directory = typeof props.directory === "string" ? props.directory : ""
+      const version = [
+        "vault-slot",
+        String(changed.Version()),
+        String(vaultPending.Version()),
+        sessionId,
+        server,
+        directory,
+        props.draft ? "1" : "0",
+      ].join("|")
+      const key = `opencode-bot.vault-slot.${sessionId || "none"}`
+      return view.Memo(key, version, () => {
+        if (!sessionId) return null
+        const matches = readVaultPending().filter((item) => vaultPendingMatchesComposer(item, props))
+        if (matches.length === 0) return null
+        matches.sort((a, b) => a.receivedAt - b.receivedAt)
+        return buildVaultRequestSlot(view, matches)
+      })
+    } catch {
+      return null
+    }
+  }
+
+  // Vault global request banner -----------------------------------------------------------------
+
+  function buildVaultBanner(view: View, live: VaultPending[], now: number): UiNode {
+    const first = live[0]
+    const parsed = parseVaultUrl(first.url)
+    const host = parsed ? parsed.hostname : "unknown host"
+    const pathname = parsed ? parsed.pathname : ""
+    const target = `${host}${pathname && pathname !== "/" ? pathname : ""}`
+    const extra = live.length - 1
+    return ui.row(
+      {
+        key: "opencode-bot-vault-banner",
+        w: "full",
+        minW: 0,
+        align: "center",
+        gap: 8,
+        px: 12,
+        py: 8,
+        radius: 8,
+        fill: "bg-weak",
+        border: "accent",
+        borderWidth: 1,
+        wrap: true,
+      },
+      [
+        ui.box(
+          {
+            key: "badge",
+            w: 24,
+            h: 24,
+            radius: 12,
+            fill: "bg-base",
+            border: "border-base",
+            borderWidth: 1,
+            center: true,
+            align: "center",
+            justify: "center",
+            shrink: false,
+          },
+          [ui.icon("lock", { key: "glyph", size: 13, color: "accent" })],
+        ),
+        ui.text("Vault request", {
+          key: "title",
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          shrink: true,
+          minW: 0,
+        }),
+        ui.badge({ key: "method", text: first.method, variant: "accent", shrink: true, minW: 0 }),
+        ui.text(target, {
+          key: "target",
+          size: 11,
+          color: "text-weak",
+          mono: true,
+          truncate: true,
+          shrink: true,
+          minW: 0,
+          maxW: 260,
+          help: first.url,
+        }),
+        ui.text(first.purpose, {
+          key: "purpose",
+          size: 11,
+          color: "text-weak",
+          truncate: true,
+          grow: 1,
+          shrink: true,
+          minW: 0,
+          help: first.purpose,
+        }),
+        ui.badge({
+          key: "time",
+          text: formatVaultTimeLeft(first.expiresAt, now),
+          variant: "subtle",
+          shrink: true,
+          minW: 0,
+        }),
+        extra > 0
+          ? ui.badge({
+              key: "more",
+              text: `+${extra} more`,
+              variant: "subtle",
+              shrink: true,
+              minW: 0,
+              help: `${extra} more vault request${extra === 1 ? "" : "s"} pending`,
+            })
+          : null,
+        ui.button({
+          key: "review",
+          text: "Review",
+          icon: "lock",
+          variant: "primary",
+          size: "small",
+          shrink: true,
+          minW: 0,
+          help: "Review this vault request",
+          onPress: view.Handler(() => openVaultRequestDialog(first.requestId)),
+        }),
+      ],
+    )
+  }
+
+  function renderVaultBanner(view: View, props: WindowEdgeSlotProps): UiNode | null {
+    try {
+      const width = typeof props.width === "number" ? Math.round(props.width) : 0
+      const version = [
+        "vault-banner",
+        String(changed.Version()),
+        String(vaultPending.Version()),
+        String(width),
+        vaultRequestDialogOpen() ? "1" : "0",
+      ].join("|")
+      return view.Memo("opencode-bot.vault.banner", version, () => {
+        if (vaultRequestDialogOpen()) return null
+        const now = Date.now()
+        const live = readVaultPending()
+          .filter((item) => item.expiresAt > now)
+          .sort((a, b) => a.receivedAt - b.receivedAt || a.expiresAt - b.expiresAt)
+        if (live.length === 0) return null
+        return buildVaultBanner(view, live, now)
+      })
+    } catch {
+      return null
+    }
+  }
+
+  function openVaultPanel(): void {
+    let opened = false
+    try {
+      if (App.Route().kind === "session") {
+        Layout.OpenPanel(VAULT_PANEL)
+        opened = true
+      }
+    } catch {
+      opened = false
+    }
+    if (opened) {
+      closeOpenDialog()
+      return
+    }
+    try {
+      Dialog.Open(VAULT_DIALOG)
+    } catch (error) {
+      try {
+        Toast.Error("Could not open Vault", describeError(error))
+      } catch {}
+    }
+  }
+
   // Cleanup ------------------------------------------------------------------------------------
 
   function dispose(): void {
@@ -4413,6 +8509,12 @@ export default plugin.defineWindow((ctx) => {
       clearTimeout(eventTimer)
       eventTimer = null
     }
+    if (vaultTickTimer !== null) {
+      clearInterval(vaultTickTimer)
+      vaultTickTimer = null
+    }
+    dismissAllVaultRequestToasts()
+    clearVaultSecretEditor()
     for (const off of disposers) {
       try {
         off()
@@ -4462,6 +8564,51 @@ export default plugin.defineWindow((ctx) => {
       bump()
     }),
   )
+  track(
+    vaultLabelEditor.Changed.Connect(() => {
+      if (vaultCredentialForm.labelInvalid) vaultCredentialForm.labelInvalid = false
+      if (vaultRequestForm.labelInvalid) vaultRequestForm.labelInvalid = false
+      if (vaultCredentialForm.error) vaultCredentialForm.error = ""
+      if (vaultRequestForm.error) vaultRequestForm.error = ""
+      bump()
+    }),
+  )
+  track(
+    vaultOriginsEditor.Changed.Connect(() => {
+      if (vaultCredentialForm.originsInvalid) vaultCredentialForm.originsInvalid = false
+      if (vaultRequestForm.originsInvalid) vaultRequestForm.originsInvalid = false
+      if (vaultCredentialForm.error) vaultCredentialForm.error = ""
+      if (vaultRequestForm.error) vaultRequestForm.error = ""
+      bump()
+    }),
+  )
+  track(
+    vaultUserEditor.Changed.Connect(() => {
+      if (vaultCredentialForm.userInvalid) vaultCredentialForm.userInvalid = false
+      if (vaultRequestForm.userInvalid) vaultRequestForm.userInvalid = false
+      if (vaultCredentialForm.error) vaultCredentialForm.error = ""
+      if (vaultRequestForm.error) vaultRequestForm.error = ""
+      bump()
+    }),
+  )
+  track(
+    vaultHeaderEditor.Changed.Connect(() => {
+      if (vaultCredentialForm.headerInvalid) vaultCredentialForm.headerInvalid = false
+      if (vaultRequestForm.headerInvalid) vaultRequestForm.headerInvalid = false
+      if (vaultCredentialForm.error) vaultCredentialForm.error = ""
+      if (vaultRequestForm.error) vaultRequestForm.error = ""
+      bump()
+    }),
+  )
+  track(
+    vaultSecretEditor.Changed.Connect(() => {
+      if (vaultCredentialForm.secretInvalid) vaultCredentialForm.secretInvalid = false
+      if (vaultRequestForm.secretInvalid) vaultRequestForm.secretInvalid = false
+      if (vaultCredentialForm.error) vaultCredentialForm.error = ""
+      if (vaultRequestForm.error) vaultRequestForm.error = ""
+      bump()
+    }),
+  )
 
   track(Servers.Changed.Connect(() => onServersChanged()))
   try {
@@ -4480,6 +8627,17 @@ export default plugin.defineWindow((ctx) => {
   try {
     track(reportsStore.Changed.Connect(() => bump()))
   } catch {}
+  try {
+    track(vaultStore.Changed.Connect(() => bump()))
+  } catch {}
+  try {
+    track(
+      vaultPending.Changed.Connect(() => {
+        dismissStaleVaultRequestToasts()
+        bump()
+      }),
+    )
+  } catch {}
   track(
     Server.Connected.Connect((connected) => {
       if (connected) refreshReadyServers()
@@ -4488,6 +8646,23 @@ export default plugin.defineWindow((ctx) => {
   track(
     Server.OnEvent("session.", { allServers: true }).Connect((event) => {
       onSessionEvent(event)
+    }),
+  )
+  // Subscribe with overlapping prefixes and the exact event type: hosts may match prefixes by
+  // startsWith or exactly, and `onVaultRequestEvent` dedupes by requestId before side effects.
+  track(
+    Server.OnEvent("rpc.bot.", { allServers: true }).Connect((event) => {
+      onVaultRequestEvent(event)
+    }),
+  )
+  track(
+    Server.OnEvent("rpc.", { allServers: true }).Connect((event) => {
+      onVaultRequestEvent(event)
+    }),
+  )
+  track(
+    Server.OnEvent("rpc.bot.vaultRequest", { allServers: true }).Connect((event) => {
+      onVaultRequestEvent(event)
     }),
   )
   track(
@@ -4519,6 +8694,20 @@ export default plugin.defineWindow((ctx) => {
     render: (view, props) => renderHome(view, props),
   })
 
+  ctx.AddSlot({
+    id: VAULT_SLOT_REQUEST,
+    at: "composer.before",
+    order: 20,
+    render: (view, props) => renderVaultRequestSlot(view, props),
+  })
+
+  ctx.AddSlot({
+    id: VAULT_SLOT_BANNER,
+    at: "window.bottom",
+    order: 20,
+    render: (view, props) => renderVaultBanner(view, props),
+  })
+
   ctx.AddPanel({
     id: PANEL_BOTS,
     title: "Bots",
@@ -4535,6 +8724,15 @@ export default plugin.defineWindow((ctx) => {
     icon: "window-analytics",
     width: 560,
     render: (view, props) => renderReportsPanel(view, props),
+  })
+
+  ctx.AddPanel({
+    id: VAULT_PANEL,
+    title: "Vault",
+    description: "Encrypted credentials for your bots",
+    icon: "lock",
+    width: 520,
+    render: (view, props) => renderVaultPanel(view, props),
   })
 
   ctx.AddCodeBlock({
@@ -4591,6 +8789,16 @@ export default plugin.defineWindow((ctx) => {
     },
   })
 
+  ctx.AddCommand({
+    id: "vault",
+    title: "Bots: Open vault",
+    description: "Manage encrypted credentials for your bots",
+    group: "Bots",
+    run: () => {
+      openVaultPanel()
+    },
+  })
+
   ctx.AddDialog({
     id: DIALOG_DASHBOARD,
     title: "Bots",
@@ -4623,12 +8831,47 @@ export default plugin.defineWindow((ctx) => {
     },
   })
 
+  ctx.AddDialog({
+    id: VAULT_DIALOG,
+    title: "Vault",
+    size: "large",
+    layer: "standard",
+    render: (view) => renderVaultDialog(view),
+  })
+
+  ctx.AddDialog({
+    id: VAULT_CREDENTIAL_DIALOG,
+    title: "Vault credential",
+    size: "normal",
+    layer: "standard",
+    render: (view) => renderVaultCredentialDialog(view),
+    onDismiss: () => {
+      if (vaultDialogOpening) return
+      resetVaultCredentialForm()
+      bump()
+    },
+  })
+
+  ctx.AddDialog({
+    id: VAULT_REQUEST_DIALOG,
+    title: "Vault request",
+    size: "normal",
+    layer: "standard",
+    render: (view) => renderVaultRequestDialog(view),
+    onDismiss: () => {
+      if (vaultDialogOpening) return
+      resetVaultRequestForm()
+      bump()
+    },
+  })
+
   // Initial load + polling ---------------------------------------------------------------------
 
   const initialServers = snapshotServers()
   lastServerSignature = serverSignature(initialServers)
   syncRuntimes(initialServers)
   pollTimer = setInterval(() => pollOnce(), POLL_INTERVAL_MS)
+  vaultTickTimer = setInterval(() => vaultTick(), 1000)
 
   return dispose
 })

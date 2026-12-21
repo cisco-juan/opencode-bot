@@ -631,11 +631,6 @@ export function createRuntime(host: RuntimeHost, options: BotOptions): BotRuntim
       timer = setTimeout(() => {
         waiter({ status: "timeout", error: `Compaction timed out after ${limitLabel}` });
       }, limitMs);
-      try {
-        (timer as { unref?: () => void }).unref?.();
-      } catch {
-        // unref is optional depending on the runtime.
-      }
 
       const cleanup = (): void => {
         if (timer !== undefined) {
@@ -687,11 +682,6 @@ export function createRuntime(host: RuntimeHost, options: BotOptions): BotRuntim
             resolve("timeout");
           }, remainingMs);
         });
-        try {
-          (idleTimer as { unref?: () => void }).unref?.();
-        } catch {
-          // unref is optional depending on the runtime.
-        }
         try {
           await Promise.race<"idle" | "timeout">([
             host.session.wait({ sessionID }).then(() => "idle" as const),

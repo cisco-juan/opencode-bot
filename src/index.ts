@@ -4,8 +4,8 @@
  * Wires the bot engine to OpenCode:
  * - registers the generic `bot` agent (identity/persona/memory arrive per bot
  *   through session instruction entries)
- * - registers the `bot_task`, `bot_ask`, `bot_tasks`, `bot_remember` and
- *   `bot_recall` tools
+ * - registers the `bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`,
+ *   `bot_recall` and `bot_vault_use` tools
  * - registers the `/bot` command (commands.ts)
  * - registers the `bot` RPC contract (rpc.ts) used by the TUI, the Desktop GUI
  *   and any external client
@@ -29,10 +29,55 @@ import { BotStore } from "./bot/store.ts";
 import { formatMemoryDetail, formatMemoryList, formatTaskDetail, formatTaskList, truncate } from "./bot/text.ts";
 import { MEMORY_KINDS, isTaskStatus, isTerminalStatus } from "./bot/types.ts";
 import type { BotRecord, BotTask, MemoryScope, TaskStatus } from "./bot/types.ts";
+import {
+  VAULT_APPROVAL_TIMEOUT_MS,
+  VAULT_METHODS,
+  VaultBroker,
+  formatVaultFailure,
+  formatVaultOutcome,
+  normalizeVaultCompletionInput,
+  validateVaultUseInput,
+} from "./bot/vault.ts";
+import type { VaultRequestPayload } from "./bot/vault.ts";
+import {
+  LocalVault,
+  buildLocalVaultPermissionMetadata,
+  formatVaultPermissionMessage,
+} from "./bot/vault-local.ts";
+import type {
+  LocalVaultApprove,
+  LocalVaultApproveInput,
+  LocalVaultToolSource,
+} from "./bot/vault-local.ts";
 import { BotRpc } from "./rpc.ts";
 
 type RegistrationLike = { dispose?: () => Promise<void> | void };
 type UnknownRecord = Record<string, unknown>;
+
+type PermissionEvaluationLike = {
+  action?: unknown;
+  metadata?: unknown;
+  effect?: string;
+  message?: string;
+  [key: string]: unknown;
+};
+
+type PermissionLike = {
+  assert?: (input: Record<string, unknown>) => Promise<void>;
+  hook?: (
+    name: "evaluate",
+    callback: (evaluation: PermissionEvaluationLike) => void | Promise<void>,
+  ) => Promise<RegistrationLike>;
+};
+
+function toolSourceFromContext(context: unknown): LocalVaultToolSource | undefined {
+  if (typeof context !== "object" || context === null) return undefined;
+  const record = context as UnknownRecord;
+  const messageID = typeof record.messageID === "string" ? record.messageID.trim() : "";
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  if (messageID.length === 0 || id.length === 0) return undefined;
+  return { type: "tool", messageID, id };
+}
 
 function argRecord(input: unknown): UnknownRecord {
   return typeof input === "object" && input !== null && !Array.isArray(input)
@@ -51,6 +96,13 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   if (typeof error === "string" && error.length > 0) return error;
   return "Unexpected error";
+}
+
+/** Plugin location directory when the runtime exposes one (for Desktop routing). */
+function pluginLocationDirectory(ctx: Plugin.Context): string | undefined {
+  const location = (ctx as unknown as { location?: { directory?: unknown } }).location;
+  const directory = location?.directory;
+  return typeof directory === "string" && directory.trim().length > 0 ? directory : undefined;
 }
 
 const DEFAULT_ASK_TIMEOUT_MS = 180_000;
@@ -153,6 +205,59 @@ export default Plugin.define({
     const engine = new BotEngine({ runtime, store, options });
 
     await engine.start();
+
+    // ----- vault broker ---------------------------------------------------
+
+    let emitVaultRequest: ((payload: VaultRequestPayload) => Promise<void>) | undefined;
+    const vaultBroker = new VaultBroker({
+      timeoutMs: VAULT_APPROVAL_TIMEOUT_MS,
+      emit: async (payload) => {
+        if (!emitVaultRequest) {
+          throw new Error("Vault is unavailable: Desktop connection is not ready.");
+        }
+        await emitVaultRequest(payload);
+      },
+    });
+
+    // ----- local vault ----------------------------------------------------
+
+    let approveLocalVault: LocalVaultApprove | undefined;
+    const permissionApi = (ctx as unknown as { permission?: PermissionLike }).permission;
+    if (
+      permissionApi &&
+      typeof permissionApi.hook === "function" &&
+      typeof permissionApi.assert === "function"
+    ) {
+      try {
+        const permissionHookRegistration = await permissionApi.hook("evaluate", (evaluation) => {
+          if (!evaluation || evaluation.action !== "bot.vault.use") return;
+          evaluation.effect = "ask";
+          evaluation.message = formatVaultPermissionMessage(evaluation.metadata);
+        });
+        if (permissionHookRegistration) {
+          registrations.push(permissionHookRegistration as RegistrationLike);
+        }
+        const assertPermission = permissionApi.assert.bind(permissionApi);
+        approveLocalVault = async (input: LocalVaultApproveInput): Promise<void> => {
+          const assertInput: Record<string, unknown> = {
+            sessionID: input.sessionID,
+            action: "bot.vault.use",
+            resources: [`${input.request.method} ${input.request.url}`],
+            metadata: buildLocalVaultPermissionMetadata(input),
+          };
+          if (input.source !== undefined) assertInput.source = input.source;
+          await assertPermission(assertInput);
+        };
+      } catch {
+        // Without the evaluate hook forcing `ask`, default rules could auto-allow:
+        // fail closed for local credentials instead of prompting weakly.
+        approveLocalVault = undefined;
+      }
+    }
+    const localVault = new LocalVault({
+      storage: runtime.storage,
+      ...(approveLocalVault !== undefined ? { approve: approveLocalVault } : {}),
+    });
 
     // ----- agent ----------------------------------------------------------
 
@@ -364,6 +469,83 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "bot_vault_use",
+        description:
+          "Make an authenticated HTTP/HTTPS request using credentials from the user's vault. Call this when an HTTP/HTTPS request needs a password, token or API key from the user's vault; each request must be approved by the user (in OpenCode Desktop, or through OpenCode's native permission prompt when using local credentials configured with /bot vault add). The user approves the request and enters or selects the credential securely in OpenCode Desktop, or the local vault injects a credential whose secret stays in an environment variable, an owner-only file (0600) or the Linux OS keyring (never in tool arguments or chat); the credential is never shown to you. Never ask the user for passwords or tokens in chat and never put secrets in tool arguments. Returns only the sanitized HTTP result (status and truncated body). The vault supports HTTP/HTTPS requests in this phase (no browser login or shell/SSH).",
+        input: {
+          type: "object",
+          properties: {
+            url: {
+              type: "string",
+              maxLength: 2000,
+              description: "Target http:// or https:// URL (max 2000 chars; no embedded user:pass@ credentials).",
+            },
+            method: {
+              type: "string",
+              enum: [...VAULT_METHODS],
+              description: "HTTP method (default GET).",
+            },
+            headers: {
+              type: "object",
+              additionalProperties: { type: "string" },
+              maxProperties: 20,
+              description:
+                "Optional request headers with string values (max 20; authentication, cookie and hop-by-hop headers are rejected).",
+            },
+            body: {
+              type: "string",
+              maxLength: 65536,
+              description: "Optional request body (max 65536 chars).",
+            },
+            purpose: {
+              type: "string",
+              maxLength: 300,
+              description: "Short explanation shown to the user in the approval prompt (max 300 chars).",
+            },
+            credential: {
+              type: "string",
+              maxLength: 100,
+              description: "Optional credential hint label to preselect in the vault (max 100 chars).",
+            },
+          },
+          required: ["url", "purpose"],
+          additionalProperties: false,
+        },
+        execute: async (input, context) => {
+          try {
+            const sessionID = String(context.sessionID);
+            const validated = validateVaultUseInput(input);
+            if (!validated.ok) return { content: formatVaultFailure(validated.error) };
+            let botId: string | undefined;
+            try {
+              const sessionBot = await engine.findBotBySession(sessionID);
+              if (sessionBot) botId = sessionBot.id;
+            } catch {
+              // botId is optional routing context for Desktop and permission metadata.
+            }
+            const toolSource = toolSourceFromContext(context);
+            const localOutcome = await localVault.use(validated.value, {
+              sessionID,
+              ...(botId !== undefined ? { botId } : {}),
+              ...(context.signal ? { signal: context.signal } : {}),
+              ...(toolSource !== undefined ? { source: toolSource } : {}),
+            });
+            if (localOutcome.handled) return { content: localOutcome.content };
+            const directory = pluginLocationDirectory(ctx);
+            const outcome = await vaultBroker.request(validated.value, {
+              sessionID,
+              ...(context.signal ? { signal: context.signal } : {}),
+              ...(directory !== undefined ? { directory } : {}),
+              ...(botId !== undefined ? { botId } : {}),
+            });
+            return { content: formatVaultOutcome(outcome) };
+          } catch (error) {
+            return { content: formatVaultFailure(error) };
+          }
+        },
+      });
+
+      editor.add({
         name: "bot_remember",
         description:
           "Save a durable memory for a bot (defaults to the current chat's bot, else the active bot). Kinds: note, summary, task, chat, fact, decision, preference, bugfix, pattern, discovery. Use topic to update an existing memory in place, pinned for always-visible facts, scope shared for memory every bot can see. <private> blocks are redacted.",
@@ -479,9 +661,9 @@ export default Plugin.define({
     const commandRegistration = await ctx.command.transform((editor) => {
       editor.add({
         name: "bot",
-        description: "Manage bots, background tasks, routines, models, and memory",
+        description: "Manage bots, background tasks, routines, models, memory and the local vault",
         execute: async ({ sessionID, prompt }) => {
-          const reply = await handleBotCommand(engine, String(prompt?.text ?? ""), String(sessionID));
+          const reply = await handleBotCommand(engine, String(prompt?.text ?? ""), String(sessionID), localVault);
           await replyInSession(ctx, sessionID, reply);
         },
       });
@@ -668,12 +850,22 @@ export default Plugin.define({
         const owner = await resolveMemoryOwnerRef(engine, id);
         return { observation: await engine.shareMemory(id, owner) };
       },
+
+      completeVaultRequest: async (input) => {
+        const normalized = normalizeVaultCompletionInput(argRecord(input));
+        if (!normalized) return { accepted: false };
+        return vaultBroker.complete(normalized);
+      },
     });
+    emitVaultRequest = async (payload) => {
+      await rpcRegistration.events.emit("vaultRequest", payload);
+    };
     registrations.push(rpcRegistration as RegistrationLike);
 
     // ----- cleanup --------------------------------------------------------
 
     return async () => {
+      vaultBroker.close();
       await engine.stop();
       for (const registration of registrations.reverse()) {
         try {

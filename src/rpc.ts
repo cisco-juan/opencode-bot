@@ -5,7 +5,8 @@
  *
  * Plain JSON Schema keeps the contract dependency-free; OpenCode validates
  * inputs and outputs at runtime. Every method declares both `input` and
- * `output`. Object schemas reject unknown properties.
+ * `output`. Object schemas reject unknown properties. Events use the same
+ * JSON Schema approach (`vaultRequest` is emitted as `rpc.bot.vaultRequest`).
  */
 import { Rpc } from "@opencode/plugin/rpc";
 
@@ -641,6 +642,62 @@ export const BotRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+
+    /**
+     * Complete a pending `vaultRequest` event with the user's decision and the
+     * sanitized HTTP result from the Desktop executor. `accepted` is false for
+     * unknown, expired or already completed requests.
+     */
+    completeVaultRequest: {
+      input: {
+        type: "object",
+        properties: {
+          requestId: { type: "string", maxLength: 128 },
+          approved: { type: "boolean" },
+          status: { type: "integer", minimum: 0 },
+          bodyText: { type: "string", maxLength: 20000 },
+          error: { type: "string", maxLength: 2000 },
+        },
+        required: ["requestId", "approved"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          accepted: { type: "boolean" },
+        },
+        required: ["accepted"],
+        additionalProperties: false,
+      },
+    },
   },
-  events: {},
+  events: {
+    /**
+     * Emitted when a bot asks to use a vault credential for an HTTP/HTTPS
+     * request. Desktop listens for `rpc.bot.vaultRequest`, shows an approval
+     * prompt (the user enters or selects the credential securely there) and
+     * calls `completeVaultRequest` with the sanitized result. The event never
+     * carries credential values.
+     */
+    vaultRequest: {
+      schema: {
+        type: "object",
+        properties: {
+          requestId: { type: "string" },
+          directory: { type: "string" },
+          sessionID: { type: "string" },
+          botId: { type: "string" },
+          method: { type: "string" },
+          url: { type: "string" },
+          headers: { type: "object", additionalProperties: { type: "string" } },
+          body: { type: "string" },
+          purpose: { type: "string" },
+          credential: { type: "string" },
+          expiresAt: { type: "number" },
+        },
+        required: ["requestId", "sessionID", "method", "url", "purpose", "expiresAt"],
+        additionalProperties: false,
+      },
+    },
+  },
 });

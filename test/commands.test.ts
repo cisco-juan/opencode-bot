@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { handleBotCommand, parseBotCommand } from "../src/bot/commands.ts";
+import { LocalVault } from "../src/bot/vault-local.ts";
 import type {
   BotEngine,
   CreateBotInput,
@@ -24,6 +25,7 @@ import type {
   MemoryScope,
   SettingsView,
 } from "../src/bot/types.ts";
+import { MemoryKV } from "./helpers.ts";
 
 // ----- parseBotCommand -----------------------------------------------------
 
@@ -862,4 +864,264 @@ test("handleBotCommand: memory summary, search, show, forget, pin, share", async
 
   fake.errors.memoryStats = "stats failed";
   assert.equal(await handleBotCommand(engine, "memory"), "Error: stats failed");
+});
+
+// ----- local vault commands -------------------------------------------------
+
+test("parseBotCommand: vault commands", () => {
+  assert.deepEqual(parseBotCommand("vault"), { type: "vault-list" });
+  assert.deepEqual(parseBotCommand("  VAULT   list "), { type: "vault-list" });
+  assert.deepEqual(parseBotCommand("vault list"), { type: "vault-list" });
+  assert.deepEqual(parseBotCommand("vault list extra"), { type: "vault-help" });
+  assert.deepEqual(parseBotCommand("vault help"), { type: "vault-help" });
+  assert.deepEqual(parseBotCommand("vault HELP"), { type: "vault-help" });
+  assert.deepEqual(parseBotCommand("vault unknown"), { type: "vault-help" });
+
+  assert.deepEqual(
+    parseBotCommand("vault add ExampleAPI bearer https://api.example.com env:EXAMPLE_TOKEN"),
+    {
+      type: "vault-add",
+      label: "ExampleAPI",
+      auth: "bearer",
+      origins: "https://api.example.com",
+      source: "env:EXAMPLE_TOKEN",
+    },
+  );
+  assert.deepEqual(
+    parseBotCommand(
+      "vault add MyAPI basic:alice https://api.example.com,http://localhost:3000 file:/tmp/My Secrets/token.txt",
+    ),
+    {
+      type: "vault-add",
+      label: "MyAPI",
+      auth: "basic:alice",
+      origins: "https://api.example.com,http://localhost:3000",
+      source: "file:/tmp/My Secrets/token.txt",
+    },
+  );
+  assert.deepEqual(
+    parseBotCommand("vault add HeaderAPI header:X-API-Key https://api.example.com keyring:my_token"),
+    {
+      type: "vault-add",
+      label: "HeaderAPI",
+      auth: "header:X-API-Key",
+      origins: "https://api.example.com",
+      source: "keyring:my_token",
+    },
+  );
+  assert.deepEqual(parseBotCommand("vault add"), {
+    type: "vault-add",
+    label: "",
+    auth: "",
+    origins: "",
+    source: "",
+  });
+  assert.deepEqual(parseBotCommand("vault add OnlyLabel"), {
+    type: "vault-add",
+    label: "OnlyLabel",
+    auth: "",
+    origins: "",
+    source: "",
+  });
+  assert.deepEqual(parseBotCommand("vault add Label bearer"), {
+    type: "vault-add",
+    label: "Label",
+    auth: "bearer",
+    origins: "",
+    source: "",
+  });
+  assert.deepEqual(parseBotCommand("vault add Label bearer https://api.example.com"), {
+    type: "vault-add",
+    label: "Label",
+    auth: "bearer",
+    origins: "https://api.example.com",
+    source: "",
+  });
+
+  assert.deepEqual(parseBotCommand("vault show lv_abc"), { type: "vault-show", ref: "lv_abc" });
+  assert.deepEqual(parseBotCommand("vault show My Label"), { type: "vault-show", ref: "My Label" });
+  assert.deepEqual(parseBotCommand("vault show"), { type: "vault-show", ref: "" });
+  for (const sub of ["remove", "rm", "delete", "DELETE"]) {
+    assert.deepEqual(parseBotCommand(`vault ${sub} lv_abc`), { type: "vault-remove", ref: "lv_abc" });
+    assert.deepEqual(parseBotCommand(`vault ${sub}`), { type: "vault-remove", ref: "" });
+  }
+});
+
+test("handleBotCommand: local vault list/add/show/remove, usage and unavailable replies", async () => {
+  const engine = asEngine(new FakeEngine());
+
+  // Without a LocalVault argument, vault actions report unavailable (help still works).
+  assert.equal(await handleBotCommand(engine, "vault"), "Local vault is unavailable.");
+  assert.equal(await handleBotCommand(engine, "vault list"), "Local vault is unavailable.");
+  assert.equal(await handleBotCommand(engine, "vault show lv_1"), "Local vault is unavailable.");
+  assert.equal(await handleBotCommand(engine, "vault remove lv_1"), "Local vault is unavailable.");
+  assert.equal(
+    await handleBotCommand(engine, "vault add ExampleAPI bearer https://api.example.com env:TOKEN"),
+    "Local vault is unavailable.",
+  );
+  assert.match(await handleBotCommand(engine, "vault help"), /Local vault commands:/);
+  assert.match(await handleBotCommand(engine, "vault bogus"), /Local vault commands:/);
+  assert.match(await handleBotCommand(engine, "vault help"), /Secrets are never passed on the command line/);
+
+  const kv = new MemoryKV();
+  const secret = "command-secret-value";
+  let idSeq = 0;
+  let now = 1_000;
+  const vault = new LocalVault({
+    storage: kv,
+    env: { MY_TOKEN: secret },
+    now: () => now,
+    idGenerator: () => `lv_cmd_${++idSeq}`,
+  });
+
+  assert.match(
+    await handleBotCommand(engine, "vault list", "ses_cmd", vault),
+    /^Local vault is empty\./,
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault add", "ses_cmd", vault),
+    "Usage: vault add <label> <bearer|basic:<user>|header:<Name>> <origins> <env:VAR|file:path|keyring:name>",
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault add Label bearer https://api.example.com", "ses_cmd", vault),
+    "Usage: vault add <label> <bearer|basic:<user>|header:<Name>> <origins> <env:VAR|file:path|keyring:name>",
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault show", "ses_cmd", vault),
+    "Usage: vault show <id|label>",
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault remove", "ses_cmd", vault),
+    "Usage: vault remove <id|label>",
+  );
+
+  // Invalid auth/source/metadata never stores anything and never echoes secrets.
+  assert.match(
+    await handleBotCommand(engine, "vault add Label token https://api.example.com env:MY_TOKEN", "ses_cmd", vault),
+    /^Error: Invalid auth\. Use bearer, basic:<username> or header:<Header-Name>\.$/,
+  );
+  assert.match(
+    await handleBotCommand(engine, "vault add Label bearer https://api.example.com secret:MY_TOKEN", "ses_cmd", vault),
+    /^Error: Invalid secret source\. Use env:<VAR>, file:<path> or keyring:<name>\.$/,
+  );
+  assert.match(
+    await handleBotCommand(
+      engine,
+      "vault add Label bearer https://api.example.com/path env:MY_TOKEN",
+      "ses_cmd",
+      vault,
+    ),
+    /^Error: origins must be exact origins only/,
+  );
+  assert.match(
+    await handleBotCommand(engine, "vault add Label bearer https://api.example.com env:1BAD", "ses_cmd", vault),
+    /^Error: source env name must be a valid environment variable name/,
+  );
+  // `basic:` with an empty username reaches validation through the 4-token form.
+  assert.match(
+    await handleBotCommand(engine, "vault add Label basic: https://api.example.com env:MY_TOKEN", "ses_cmd", vault),
+    /^Error: username is required for basic credentials\.$/,
+  );
+  assert.match(
+    await handleBotCommand(engine, "vault add Label basic:alice https://api.example.com/path env:MY_TOKEN", "ses_cmd", vault),
+    /^Error: origins must be exact origins only/,
+  );
+  assert.equal((await vault.listCredentials()).length, 0);
+
+  // Add, list, show and update (case-insensitive label upsert) keep only non-secret metadata.
+  const added = await handleBotCommand(
+    engine,
+    "vault add ExampleAPI bearer https://API.example.com:443 env:MY_TOKEN",
+    "ses_cmd",
+    vault,
+  );
+  assert.equal(
+    added,
+    'Created local vault credential lv_cmd_1 "ExampleAPI" (bearer, origins: https://api.example.com, source: env:MY_TOKEN).',
+  );
+  const listed = await handleBotCommand(engine, "vault list", "ses_cmd", vault);
+  assert.match(listed, /^Local vault credentials \(1\):/);
+  assert.match(
+    listed,
+    /- lv_cmd_1 ExampleAPI \[bearer\] origins: https:\/\/api\.example\.com source: env:MY_TOKEN last used: never/,
+  );
+  const shown = await handleBotCommand(engine, "vault show exampleapi", "ses_cmd", vault);
+  assert.match(shown, /^Local vault credential lv_cmd_1/);
+  assert.match(shown, /Label: ExampleAPI/);
+  assert.match(shown, /Auth: bearer/);
+  assert.match(shown, /Origins: https:\/\/api\.example\.com/);
+  assert.match(shown, /Source: env:MY_TOKEN/);
+  assert.match(shown, /Last used: never/);
+  assert.equal(shown, await handleBotCommand(engine, "vault show lv_cmd_1", "ses_cmd", vault));
+
+  now = 2_000;
+  const updated = await handleBotCommand(
+    engine,
+    "vault add EXAMPLEAPI basic:alice https://api.example.com env:MY_TOKEN",
+    "ses_cmd",
+    vault,
+  );
+  assert.equal(
+    updated,
+    'Updated local vault credential lv_cmd_1 "EXAMPLEAPI" (basic:alice, origins: https://api.example.com, source: env:MY_TOKEN).',
+  );
+  assert.match(await handleBotCommand(engine, "vault show lv_cmd_1", "ses_cmd", vault), /Auth: basic:alice/);
+  assert.equal((await vault.listCredentials()).length, 1);
+
+  // Missing secret sources still add metadata and include a clear non-secret warning.
+  const warned = await handleBotCommand(
+    engine,
+    "vault add MissingAPI header:X-API-Key https://api.example.com env:MISSING_TOKEN",
+    "ses_cmd",
+    vault,
+  );
+  assert.match(
+    warned,
+    /^Created local vault credential lv_cmd_2 "MissingAPI" \(header:X-API-Key, origins: https:\/\/api\.example\.com, source: env:MISSING_TOKEN\)\.\nWarning: secret source is not ready yet .*set environment variable MISSING_TOKEN/,
+  );
+  assert.match(
+    await handleBotCommand(
+      engine,
+      "vault add FileAPI bearer https://api.example.com file:/tmp/My Secrets/token.txt",
+      "ses_cmd",
+      vault,
+    ),
+    /^Created local vault credential lv_cmd_3 "FileAPI".*\nWarning: secret source is not ready yet .*write the secret to \/tmp\/My Secrets\/token\.txt with owner-only permissions \(0600\)/,
+  );
+  assert.match(
+    await handleBotCommand(engine, "vault list", "ses_cmd", vault),
+    /FileAPI \[bearer\].*source: file:\/tmp\/My Secrets\/token\.txt/,
+  );
+
+  // Remove by label/id; missing and empty refs are clear.
+  assert.equal(
+    await handleBotCommand(engine, "vault rm exampleapi", "ses_cmd", vault),
+    'Removed local vault credential lv_cmd_1 "EXAMPLEAPI". The secret in its source was not deleted.',
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault show ExampleAPI", "ses_cmd", vault),
+    "Local vault credential not found: ExampleAPI",
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault delete lv_cmd_1", "ses_cmd", vault),
+    "Local vault credential not found: lv_cmd_1",
+  );
+  assert.equal(
+    await handleBotCommand(engine, "vault remove FileAPI", "ses_cmd", vault),
+    'Removed local vault credential lv_cmd_3 "FileAPI". The secret in its source was not deleted.',
+  );
+
+  // Replies and storage never contain the secret value.
+  const replies = [
+    added,
+    updated,
+    warned,
+    listed,
+    shown,
+    await handleBotCommand(engine, "vault list", "ses_cmd", vault),
+  ];
+  for (const reply of replies) {
+    assert.ok(!reply.includes(secret), `reply leaked secret: ${reply}`);
+  }
+  assert.ok(!JSON.stringify([...kv.data.entries()]).includes(secret));
 });

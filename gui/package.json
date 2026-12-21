@@ -1,6 +1,6 @@
 {
   "name": "opencode-bot-gui",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "OpenCode Desktop GUI part of opencode-bot: a multi-server Bots dashboard.",

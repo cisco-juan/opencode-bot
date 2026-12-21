@@ -15,6 +15,7 @@ test("RPC contract id, methods and events", () => {
   assert.equal(rpc.id, "bot");
   assert.deepEqual(Object.keys(rpc.methods).sort(), [
     "cancelTask",
+    "completeVaultRequest",
     "createBot",
     "deleteBot",
     "deleteMemory",
@@ -35,7 +36,7 @@ test("RPC contract id, methods and events", () => {
     "updateBot",
     "updateSettings",
   ]);
-  assert.deepEqual(rpc.events, {});
+  assert.deepEqual(Object.keys(rpc.events), ["vaultRequest"]);
 });
 
 test("every RPC method has object input and output schemas with additionalProperties false", () => {
@@ -107,6 +108,8 @@ test("no-input methods use empty object inputs; required fields are exact", () =
   assert.deepEqual(required("pinMemory", "output"), ["observation"]);
   assert.deepEqual(required("shareMemory", "input"), ["id"]);
   assert.deepEqual(required("shareMemory", "output"), ["observation"]);
+  assert.deepEqual(required("completeVaultRequest", "input"), ["requestId", "approved"]);
+  assert.deepEqual(required("completeVaultRequest", "output"), ["accepted"]);
 });
 
 test("input properties match the documented shapes", () => {
@@ -156,6 +159,25 @@ test("input properties match the documented shapes", () => {
   assert.deepEqual(Object.keys(props("deleteMemory")), ["id"]);
   assert.deepEqual(Object.keys(props("pinMemory")).sort(), ["id", "pinned"]);
   assert.deepEqual(Object.keys(props("shareMemory")), ["id"]);
+  assert.deepEqual(Object.keys(props("completeVaultRequest")).sort(), [
+    "approved",
+    "bodyText",
+    "error",
+    "requestId",
+    "status",
+  ]);
+  assert.equal(props("completeVaultRequest").requestId.type, "string");
+  assert.equal(props("completeVaultRequest").requestId.maxLength, 128);
+  assert.equal(props("completeVaultRequest").approved.type, "boolean");
+  assert.equal(props("completeVaultRequest").status.type, "integer");
+  assert.equal(props("completeVaultRequest").status.minimum, 0);
+  assert.equal(props("completeVaultRequest").bodyText.type, "string");
+  assert.equal(props("completeVaultRequest").bodyText.maxLength, 20000);
+  assert.equal(props("completeVaultRequest").error.type, "string");
+  assert.equal(props("completeVaultRequest").error.maxLength, 2000);
+  assert.deepEqual(rpc.methods.completeVaultRequest.output.properties, {
+    accepted: { type: "boolean" },
+  });
   assert.deepEqual(props("listMemory").scope.enum, ["bot", "shared", "all"]);
   assert.deepEqual(props("saveMemory").scope.enum, ["bot", "shared"]);
   assert.deepEqual(props("saveMemory").kind.enum, [
@@ -308,4 +330,37 @@ test("memory observation and preview schemas match the v0.3 model", () => {
   assert.equal(previewProps.pinned.type, "boolean");
   assert.equal(previewProps.score.type, "number");
   assert.equal(previewProps.topicKey.type, "string");
+});
+
+test("vaultRequest event schema matches the shared Desktop contract", () => {
+  const event = rpc.events.vaultRequest as { schema: Schema };
+  const schema = event.schema;
+  assert.equal(schema.type, "object");
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["requestId", "sessionID", "method", "url", "purpose", "expiresAt"]);
+  const properties = schema.properties as Record<string, Schema>;
+  assert.deepEqual(Object.keys(properties).sort(), [
+    "body",
+    "botId",
+    "credential",
+    "directory",
+    "expiresAt",
+    "headers",
+    "method",
+    "purpose",
+    "requestId",
+    "sessionID",
+    "url",
+  ]);
+  assert.equal(properties.requestId.type, "string");
+  assert.equal(properties.directory.type, "string");
+  assert.equal(properties.sessionID.type, "string");
+  assert.equal(properties.botId.type, "string");
+  assert.equal(properties.method.type, "string");
+  assert.equal(properties.url.type, "string");
+  assert.deepEqual(properties.headers, { type: "object", additionalProperties: { type: "string" } });
+  assert.equal(properties.body.type, "string");
+  assert.equal(properties.purpose.type, "string");
+  assert.equal(properties.credential.type, "string");
+  assert.equal(properties.expiresAt.type, "number");
 });

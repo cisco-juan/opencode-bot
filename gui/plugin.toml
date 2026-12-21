@@ -1,8 +1,8 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "opencode-bot"
 name = "Bots"
-version = "0.2.0"
+version = "0.3.0"
 contract = "1.22"
 description = "Your OpenCode bots across every server connection"
 entry = "init.ts"
-capabilities = ["server-rpc"]
+capabilities = ["server-rpc", "secrets", "network"]

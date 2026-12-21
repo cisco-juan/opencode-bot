@@ -18,6 +18,13 @@ import {
   formatTaskDetail,
   formatTaskList,
 } from "./text.ts";
+import type { LocalVault } from "./vault-local.ts";
+import {
+  LOCAL_VAULT_USAGE_TEXT,
+  formatLocalVaultCredentialDetail,
+  formatLocalVaultCredentialList,
+  formatLocalVaultSource,
+} from "./vault-local.ts";
 
 export type BotAction =
   | { type: "help" }
@@ -44,6 +51,11 @@ export type BotAction =
   | { type: "memory-pin"; id: string }
   | { type: "memory-unpin"; id: string }
   | { type: "memory-share"; id: string }
+  | { type: "vault-list" }
+  | { type: "vault-add"; label: string; auth: string; origins: string; source: string }
+  | { type: "vault-show"; ref: string }
+  | { type: "vault-remove"; ref: string }
+  | { type: "vault-help" }
   | { type: "submit"; goal: string };
 
 export const BOT_HELP_TEXT = [
@@ -71,6 +83,11 @@ export const BOT_HELP_TEXT = [
   "  memory forget <id> — delete a memory",
   "  memory pin <id> / memory unpin <id> — pin or unpin a memory",
   "  memory share <id> — move a bot memory to shared memory (all bots)",
+  "  vault / vault list — list local vault credentials (metadata only)",
+  "  vault add <label> <bearer|basic:<user>|header:<Name>> <origins> <env:VAR|file:path|keyring:name> — add or update a local credential",
+  "  vault show <id|label> — show local credential metadata and secret source",
+  "  vault remove <id|label> — remove local credential metadata (secret stays in its source)",
+  "  vault help — local vault usage and examples",
   "  <anything else> — submit a task to the active bot",
 ].join("\n");
 
@@ -83,6 +100,44 @@ function splitHead(trimmed: string): { head: string; rest: string } {
 function firstToken(value: string): string {
   const space = value.search(/\s/);
   return space === -1 ? value : value.slice(0, space);
+}
+
+type ParsedVaultAuth =
+  | { ok: true; kind: "bearer" }
+  | { ok: true; kind: "basic"; username: string }
+  | { ok: true; kind: "header"; headerName: string }
+  | { ok: false; error: string };
+
+function parseVaultAuthSpec(raw: string): ParsedVaultAuth {
+  const auth = raw.trim();
+  const lower = auth.toLowerCase();
+  if (lower === "bearer") return { ok: true, kind: "bearer" };
+  if (lower.startsWith("basic:")) {
+    return { ok: true, kind: "basic", username: auth.slice("basic:".length).trim() };
+  }
+  if (lower.startsWith("header:")) {
+    return { ok: true, kind: "header", headerName: auth.slice("header:".length).trim() };
+  }
+  return { ok: false, error: "Invalid auth. Use bearer, basic:<username> or header:<Header-Name>." };
+}
+
+type ParsedVaultSource =
+  | { ok: true; source: { type: "env"; name: string } | { type: "file"; path: string } | { type: "keyring"; name: string } }
+  | { ok: false; error: string };
+
+function parseVaultSourceSpec(raw: string): ParsedVaultSource {
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+  if (lower.startsWith("env:")) {
+    return { ok: true, source: { type: "env", name: text.slice("env:".length).trim() } };
+  }
+  if (lower.startsWith("file:")) {
+    return { ok: true, source: { type: "file", path: text.slice("file:".length).trim() } };
+  }
+  if (lower.startsWith("keyring:")) {
+    return { ok: true, source: { type: "keyring", name: text.slice("keyring:".length).trim() } };
+  }
+  return { ok: false, error: "Invalid secret source. Use env:<VAR>, file:<path> or keyring:<name>." };
 }
 
 /** Parse `/bot` command text into an action. Never throws. */
@@ -171,6 +226,33 @@ export function parseBotCommand(text: string): BotAction {
           return { type: "memory-search", query: rest };
       }
     }
+    case "vault": {
+      if (rest.length === 0) return { type: "vault-list" };
+      const { head: sub, rest: args } = splitHead(rest);
+      switch (sub.toLowerCase()) {
+        case "list":
+          return args.length === 0 ? { type: "vault-list" } : { type: "vault-help" };
+        case "add": {
+          const label = firstToken(args);
+          const afterLabel = args.slice(label.length).trim();
+          const auth = firstToken(afterLabel);
+          const afterAuth = afterLabel.slice(auth.length).trim();
+          const origins = firstToken(afterAuth);
+          const source = afterAuth.slice(origins.length).trim();
+          return { type: "vault-add", label, auth, origins, source };
+        }
+        case "show":
+          return { type: "vault-show", ref: args };
+        case "remove":
+        case "rm":
+        case "delete":
+          return { type: "vault-remove", ref: args };
+        case "help":
+          return { type: "vault-help" };
+        default:
+          return { type: "vault-help" };
+      }
+    }
     default:
       return { type: "submit", goal: trimmed };
   }
@@ -202,6 +284,7 @@ export async function handleBotCommand(
   engine: BotEngine,
   text: string,
   sessionID?: string,
+  vault?: LocalVault,
 ): Promise<string> {
   const action = parseBotCommand(text);
 
@@ -409,6 +492,76 @@ export async function handleBotCommand(
         const observation = await engine.shareMemory(action.id, bot.id);
         if (!observation) return `Memory not found: ${action.id}`;
         return `Shared memory ${observation.id} (${observation.scope}): ${observation.title}`;
+      }
+
+      case "vault-help":
+        return LOCAL_VAULT_USAGE_TEXT;
+
+      case "vault-list": {
+        if (!vault) return "Local vault is unavailable.";
+        const credentials = await vault.listCredentials();
+        return formatLocalVaultCredentialList(credentials);
+      }
+
+      case "vault-show": {
+        if (!vault) return "Local vault is unavailable.";
+        if (action.ref.length === 0) return "Usage: vault show <id|label>";
+        const credential = await vault.showCredential(action.ref);
+        if (!credential) return `Local vault credential not found: ${action.ref}`;
+        return formatLocalVaultCredentialDetail(credential);
+      }
+
+      case "vault-remove": {
+        if (!vault) return "Local vault is unavailable.";
+        if (action.ref.length === 0) return "Usage: vault remove <id|label>";
+        const result = await vault.removeCredential(action.ref);
+        if (!result.removed || !result.credential) {
+          return `Local vault credential not found: ${action.ref}`;
+        }
+        return `Removed local vault credential ${result.credential.id} "${result.credential.label}". The secret in its source was not deleted.`;
+      }
+
+      case "vault-add": {
+        if (!vault) return "Local vault is unavailable.";
+        if (
+          action.label.length === 0 ||
+          action.auth.length === 0 ||
+          action.origins.length === 0 ||
+          action.source.length === 0
+        ) {
+          return "Usage: vault add <label> <bearer|basic:<user>|header:<Name>> <origins> <env:VAR|file:path|keyring:name>";
+        }
+        const auth = parseVaultAuthSpec(action.auth);
+        if (!auth.ok) return `Error: ${auth.error}`;
+        const source = parseVaultSourceSpec(action.source);
+        if (!source.ok) return `Error: ${source.error}`;
+        const origins = action.origins
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+        const input: Record<string, unknown> = {
+          label: action.label,
+          kind: auth.kind,
+          origins,
+          source: source.source,
+        };
+        if (auth.kind === "basic") input.username = auth.username;
+        if (auth.kind === "header") input.headerName = auth.headerName;
+        const result = await vault.addCredential(input);
+        if (!result.ok) return `Error: ${result.error}`;
+        const credential = result.credential;
+        const authLabel =
+          credential.kind === "basic"
+            ? `basic:${credential.username ?? ""}`
+            : credential.kind === "header"
+              ? `header:${credential.headerName ?? ""}`
+              : "bearer";
+        const verb = result.created ? "Created" : "Updated";
+        const lines = [
+          `${verb} local vault credential ${credential.id} "${credential.label}" (${authLabel}, origins: ${credential.origins.join(", ")}, source: ${formatLocalVaultSource(credential.source)}).`,
+        ];
+        if (result.warning) lines.push(result.warning);
+        return lines.join("\n");
       }
 
       case "submit": {

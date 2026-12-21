@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 
 import plugin from "../src/index.ts";
 import { waitFor } from "./helpers.ts";
@@ -17,7 +19,10 @@ type ToolDef = {
   name: string;
   description: string;
   input: unknown;
-  execute: (input: unknown, context: { sessionID: string }) => Promise<{ content?: unknown }>;
+  execute: (
+    input: unknown,
+    context: { sessionID: string; signal?: AbortSignal; messageID?: string; id?: string },
+  ) => Promise<{ content?: unknown }>;
 };
 
 type CommandDef = {
@@ -81,7 +86,8 @@ class FakeHost {
   commands = new Map<string, CommandDef>();
   rpcDefinition: { id?: string } | undefined;
   rpcHandlers: Record<string, RpcHandler> = {};
-  disposed = { agent: 0, tool: 0, command: 0, rpc: 0 };
+  rpcEvents: Array<{ name: string; data: unknown }> = [];
+  disposed = { agent: 0, tool: 0, command: 0, rpc: 0, permission: 0 };
 
   sessions = new Map<string, HostSession>();
   prompts: Array<{ sessionID: string; text: string; delivery?: string; id?: string; metadata?: unknown }> = [];
@@ -146,7 +152,11 @@ class FakeHost {
       this.rpcHandlers = handlers;
       return {
         dispose: async () => { this.disposed.rpc += 1; },
-        events: { emit: async () => {} },
+        events: {
+          emit: async (...args: [string, unknown]) => {
+            this.rpcEvents.push({ name: args[0], data: JSON.parse(JSON.stringify(args[1])) });
+          },
+        },
       };
     },
   };
@@ -352,16 +362,107 @@ class FakeHost {
 
   experimental = {};
 
+  permissionHookCalls: string[] = [];
+  permissionAssertCalls: Array<Record<string, unknown>> = [];
+  permissionEvaluations: Array<Record<string, unknown>> = [];
+  permissionHookCallbacks = new Map<
+    string,
+    Array<(evaluation: Record<string, unknown>) => void | Promise<void>>
+  >();
+  permissionHookError: string | null = null;
+  permissionAssertError: string | null = null;
+
+  permission = {
+    hook: async (
+      name: string,
+      callback: (evaluation: Record<string, unknown>) => void | Promise<void>,
+    ) => {
+      if (this.permissionHookError) throw new Error(this.permissionHookError);
+      this.permissionHookCalls.push(name);
+      const callbacks = this.permissionHookCallbacks.get(name) ?? [];
+      callbacks.push(callback);
+      this.permissionHookCallbacks.set(name, callbacks);
+      return {
+        dispose: async () => {
+          this.disposed.permission += 1;
+        },
+      };
+    },
+    assert: async (input: Record<string, unknown>) => {
+      this.permissionAssertCalls.push(JSON.parse(JSON.stringify(input)) as Record<string, unknown>);
+      // Simulate OpenCode's default agent rules (allow `*`) plus the evaluate hooks.
+      const evaluation: Record<string, unknown> = {
+        sessionID: input.sessionID,
+        action: input.action,
+        resources: input.resources,
+        metadata: input.metadata,
+        effect: "allow",
+      };
+      for (const callback of this.permissionHookCallbacks.get("evaluate") ?? []) {
+        await callback(evaluation);
+      }
+      this.permissionEvaluations.push(JSON.parse(JSON.stringify(evaluation)) as Record<string, unknown>);
+      if (this.permissionAssertError) throw new Error(this.permissionAssertError);
+    },
+  };
+
   constructor(options: Record<string, unknown> = {}) {
     this.options = options;
   }
 }
 
-async function setupHost(options: Record<string, unknown> = {}): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
+async function setupHost(
+  options: Record<string, unknown> = {},
+  configure?: (host: FakeHost) => void,
+): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
   const host = new FakeHost(options);
+  configure?.(host);
   const cleanup = await plugin.setup(host as never);
   assert.equal(typeof cleanup, "function");
   return { host, cleanup: cleanup as () => Promise<void> };
+}
+
+type CapturedHttpRequest = {
+  method: string;
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+};
+
+async function startHttpServer(
+  handler: (request: CapturedHttpRequest, response: http.ServerResponse) => void,
+): Promise<{ origin: string; requests: CapturedHttpRequest[]; close: () => Promise<void> }> {
+  const requests: CapturedHttpRequest[] = [];
+  const server = http.createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    request.on("end", () => {
+      const captured: CapturedHttpRequest = {
+        method: request.method ?? "",
+        url: request.url ?? "",
+        headers: request.headers,
+        body,
+      };
+      requests.push(captured);
+      handler(captured, response);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${address.port}`;
+  return {
+    origin,
+    requests,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
 }
 
 test("plugin setup registers the generic agent, tools, command and RPC", async (t) => {
@@ -386,6 +487,7 @@ test("plugin setup registers the generic agent, tools, command and RPC", async (
     "bot_remember",
     "bot_task",
     "bot_tasks",
+    "bot_vault_use",
   ]);
   for (const tool of host.tools.values()) {
     assert.ok(tool.description.length > 0, `${tool.name} needs a description`);
@@ -401,6 +503,7 @@ test("plugin setup registers the generic agent, tools, command and RPC", async (
   assert.equal(host.rpcDefinition?.id, "bot");
   assert.deepEqual(Object.keys(host.rpcHandlers).sort(), [
     "cancelTask",
+    "completeVaultRequest",
     "createBot",
     "deleteBot",
     "deleteMemory",
@@ -508,6 +611,243 @@ test("tools submit tasks for the active/session bot and reply with the bot name"
   assert.match(String((await callTool("bot_task", { goal: "x", model: "opencode-go/missing" })).content), /Unknown model/);
   assert.match(String((await callTool("bot_task", { goal: "x", every: "sometimes" })).content), /Invalid duration/);
   assert.match(String((await callTool("bot_task", { goal: "x", bot: "Ghost" })).content), /Unknown bot "Ghost"/);
+});
+
+test("bot_vault_use emits vaultRequest, waits for completeVaultRequest and returns sanitized results", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const tool = host.tools.get("bot_vault_use")!;
+  assert.ok(tool, "bot_vault_use should be registered");
+  assert.match(tool.description, /HTTP\/HTTPS/);
+  assert.match(tool.description, /user approves/);
+  assert.match(tool.description, /Never ask the user for passwords or tokens in chat/);
+  assert.match(tool.description, /never put secrets in tool arguments/);
+  assert.match(tool.description, /sanitized HTTP result/);
+  const inputSchema = tool.input as {
+    properties: Record<string, { enum?: string[]; maxLength?: number; maxProperties?: number }>;
+    required: string[];
+    additionalProperties: boolean;
+  };
+  assert.equal(inputSchema.additionalProperties, false);
+  assert.deepEqual(inputSchema.required, ["url", "purpose"]);
+  assert.deepEqual(inputSchema.properties.method.enum, ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
+  assert.equal(inputSchema.properties.url.maxLength, 2000);
+  assert.equal(inputSchema.properties.body.maxLength, 65536);
+  assert.equal(inputSchema.properties.purpose.maxLength, 300);
+  assert.equal(inputSchema.properties.credential.maxLength, 100);
+  assert.equal(inputSchema.properties.headers.maxProperties, 20);
+
+  // Validation failures return a JSON error and emit nothing.
+  const invalid = await tool.execute({ url: "ftp://example.com", purpose: "Bad scheme" }, { sessionID: "ses_caller" });
+  assert.deepEqual(JSON.parse(String(invalid.content)), { ok: false, error: "url must use http or https." });
+  assert.equal(host.rpcEvents.length, 0);
+
+  // Approve: event payload carries the sanitized request, no secret.
+  const pending = tool.execute(
+    {
+      url: "https://api.example.com/v1/items?x=1",
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Trace": "abc" },
+      body: '{"name":"widget"}',
+      purpose: "Create a widget",
+      credential: "Example API",
+    },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 1, "vault request event");
+  const event = host.rpcEvents[0];
+  assert.equal(event.name, "vaultRequest");
+  const payload = event.data as Record<string, unknown>;
+  assert.match(String(payload.requestId), /^vreq_/);
+  assert.equal(payload.sessionID, "ses_caller");
+  assert.equal(payload.directory, "/tmp/fake-project");
+  assert.equal(payload.botId, undefined);
+  assert.equal(payload.method, "POST");
+  assert.equal(payload.url, "https://api.example.com/v1/items?x=1");
+  assert.deepEqual(payload.headers, { "Content-Type": "application/json", "X-Trace": "abc" });
+  assert.equal(payload.body, '{"name":"widget"}');
+  assert.equal(payload.purpose, "Create a widget");
+  assert.equal(payload.credential, "Example API");
+  assert.equal(typeof payload.expiresAt, "number");
+  assert.ok((payload.expiresAt as number) > Date.now());
+
+  const approved = await host.rpcHandlers.completeVaultRequest({
+    requestId: payload.requestId,
+    approved: true,
+    status: 201,
+    bodyText: '{"id":"w_1"}',
+  });
+  assert.deepEqual(approved, { accepted: true });
+  const reply = await pending;
+  assert.deepEqual(JSON.parse(String(reply.content)), {
+    ok: true,
+    status: 201,
+    body: '{"id":"w_1"}',
+  });
+  // One-shot: duplicate and unknown completions are rejected.
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: payload.requestId,
+      approved: true,
+      status: 200,
+      bodyText: "late",
+    }),
+    { accepted: false },
+  );
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: "vreq_unknown",
+      approved: true,
+      status: 200,
+      bodyText: "",
+    }),
+    { accepted: false },
+  );
+
+  // Deny: returns a clear JSON error.
+  const deniedPending = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Read items" },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 2, "second vault request event");
+  const deniedPayload = host.rpcEvents[1].data as Record<string, unknown>;
+  assert.equal(deniedPayload.method, "GET");
+  assert.equal(deniedPayload.headers, undefined);
+  assert.equal(deniedPayload.body, undefined);
+  assert.equal(deniedPayload.credential, undefined);
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: deniedPayload.requestId,
+      approved: false,
+      error: "User denied the request.",
+    }),
+    { accepted: true },
+  );
+  const deniedReply = await deniedPending;
+  assert.deepEqual(JSON.parse(String(deniedReply.content)), {
+    ok: false,
+    error: "User denied the request.",
+  });
+
+  // Abort: pending request is removed and returns a clear JSON error.
+  const controller = new AbortController();
+  const abortedPending = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Abort me" },
+    { sessionID: "ses_caller", signal: controller.signal },
+  );
+  await waitFor(() => host.rpcEvents.length === 3, "third vault request event");
+  const abortedPayload = host.rpcEvents[2].data as Record<string, unknown>;
+  controller.abort();
+  const abortedReply = await abortedPending;
+  assert.deepEqual(JSON.parse(String(abortedReply.content)), {
+    ok: false,
+    error: "Vault request aborted.",
+  });
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: abortedPayload.requestId,
+      approved: true,
+      status: 200,
+      bodyText: "late",
+    }),
+    { accepted: false },
+  );
+
+  // botId is included when the tool is called from a bot's own chat session.
+  const work = (await host.rpcHandlers.createBot({ name: "Work" })) as { bot: { id: string } };
+  const chat = (await host.rpcHandlers.ensureChat({ id: work.bot.id })) as { sessionID: string };
+  const botPending = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "From bot chat" },
+    { sessionID: chat.sessionID },
+  );
+  await waitFor(() => host.rpcEvents.length === 4, "fourth vault request event");
+  const botPayload = host.rpcEvents[3].data as Record<string, unknown>;
+  assert.equal(botPayload.botId, work.bot.id);
+  assert.equal(botPayload.sessionID, chat.sessionID);
+  await host.rpcHandlers.completeVaultRequest({
+    requestId: botPayload.requestId,
+    approved: false,
+  });
+  const botReply = await botPending;
+  assert.deepEqual(JSON.parse(String(botReply.content)), {
+    ok: false,
+    error: "Request was denied.",
+  });
+});
+
+test("completeVaultRequest handler caps oversized payloads and rejects invalid ids", async (t) => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  const tool = host.tools.get("bot_vault_use")!;
+  const rpc = host.rpcHandlers;
+
+  // Invalid request ids are rejected defensively by the handler.
+  assert.deepEqual(await rpc.completeVaultRequest({ requestId: "   ", approved: true }), { accepted: false });
+  assert.deepEqual(await rpc.completeVaultRequest({ requestId: 123, approved: true }), { accepted: false });
+  assert.deepEqual(await rpc.completeVaultRequest({ requestId: "r".repeat(300), approved: true }), {
+    accepted: false,
+  });
+
+  // Oversized bodyText is capped at 20,000 chars in the tool result.
+  const bodyPending = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Oversized body" },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 1, "vault request event");
+  const bodyPayload = host.rpcEvents[0].data as Record<string, unknown>;
+  assert.deepEqual(
+    await rpc.completeVaultRequest({
+      requestId: `  ${String(bodyPayload.requestId)}  `,
+      approved: true,
+      status: 200,
+      bodyText: "b".repeat(25000),
+    }),
+    { accepted: true },
+  );
+  const bodyReply = JSON.parse(String((await bodyPending).content)) as { ok: boolean; status: number; body: string };
+  assert.equal(bodyReply.ok, true);
+  assert.equal(bodyReply.status, 200);
+  assert.equal(bodyReply.body.length, 20000);
+  assert.ok(bodyReply.body.endsWith("…"));
+
+  // Oversized error is capped at 1,000 chars in the model result.
+  const errorPending = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Oversized error" },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 2, "second vault request event");
+  const errorPayload = host.rpcEvents[1].data as Record<string, unknown>;
+  assert.deepEqual(
+    await rpc.completeVaultRequest({
+      requestId: errorPayload.requestId,
+      approved: false,
+      error: "e".repeat(5000),
+    }),
+    { accepted: true },
+  );
+  const errorReply = JSON.parse(String((await errorPending).content)) as { ok: boolean; error: string };
+  assert.equal(errorReply.ok, false);
+  assert.equal(errorReply.error.length, 1000);
+  assert.ok(errorReply.error.endsWith("…"));
+});
+
+test("plugin cleanup rejects pending vault requests", async () => {
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  const pending = host.tools.get("bot_vault_use")!.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Wait forever" },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 1, "vault request event");
+  const requestId = String((host.rpcEvents[0].data as Record<string, unknown>).requestId);
+  await cleanup();
+  const reply = await pending;
+  assert.deepEqual(JSON.parse(String(reply.content)), {
+    ok: false,
+    error: "Vault request cancelled: plugin is shutting down.",
+  });
+  assert.deepEqual(await host.rpcHandlers.completeVaultRequest({ requestId, approved: true }), {
+    accepted: false,
+  });
 });
 
 test("bot_task from a bot's own chat rejects self-delegation and hands off to another bot with lineage", async (t) => {
@@ -1314,7 +1654,322 @@ test("cleanup stops the engine, disposes the runtime and every registration", as
   assert.equal(host.disposed.tool, 1);
   assert.equal(host.disposed.command, 1);
   assert.equal(host.disposed.rpc, 1);
+  assert.equal(host.disposed.permission, 1);
   // Lease released on stop.
   const lease = JSON.parse(JSON.stringify(host.store.get("opencode-bot/leader"))) as { until: number };
   assert.equal(lease.until, 0);
+});
+
+// ----- local vault integration ---------------------------------------------
+
+test("plugin local vault: /bot vault add, env secret, permission approval, local HTTP request and redaction", async (t) => {
+  const envName = `BOT_VAULT_PLUGIN_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  const secret = 's3cr3t-"quoted"\\slash';
+  process.env[envName] = secret;
+  t.after(() => {
+    delete process.env[envName];
+  });
+
+  const server = await startHttpServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(
+      JSON.stringify({
+        received: true,
+        echo: secret,
+        escaped: JSON.stringify(secret).slice(1, -1),
+      }),
+    );
+  });
+  t.after(async () => {
+    await server.close();
+  });
+
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  assert.deepEqual(host.permissionHookCalls, ["evaluate"]);
+
+  const command = host.commands.get("bot")!;
+  assert.match(command.description ?? "", /Manage bots/);
+  await command.execute({
+    sessionID: "ses_cmd",
+    prompt: { text: `vault add LocalAPI bearer ${server.origin} env:${envName}` },
+    delivery: "steer",
+  });
+  const addReply = host.synthetic.at(-1)?.text ?? "";
+  assert.match(addReply, /^Created local vault credential lv_[A-Za-z0-9_-]+ "LocalAPI" \(bearer/);
+  assert.match(addReply, new RegExp(`source: env:${envName}`));
+  assert.ok(!addReply.includes(secret));
+
+  const tool = host.tools.get("bot_vault_use")!;
+  const result = await tool.execute(
+    {
+      url: `${server.origin}/v1/items?x=1`,
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Trace": "abc" },
+      body: '{"name":"widget"}',
+      purpose: "Create a widget",
+      credential: "LocalAPI",
+    },
+    { sessionID: "ses_caller", messageID: "msg_1", id: "call_1" },
+  );
+
+  // The local HTTP server received the authenticated request.
+  assert.equal(server.requests.length, 1);
+  const received = server.requests[0];
+  assert.equal(received.method, "POST");
+  assert.equal(received.url, "/v1/items?x=1");
+  assert.equal(received.headers.authorization, `Bearer ${secret}`);
+  assert.equal(received.headers["content-type"], "application/json");
+  assert.equal(received.headers["x-trace"], "abc");
+  assert.equal(received.body, '{"name":"widget"}');
+
+  // Only the sanitized result reaches the model, with secrets redacted.
+  const parsed = JSON.parse(String(result.content)) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(parsed).sort(), ["body", "ok", "status"]);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.status, 200);
+  const body = String(parsed.body);
+  assert.match(body, /"received":true/);
+  assert.match(body, /\[redacted\]/);
+  assert.ok(!body.includes(secret));
+  assert.ok(!body.includes(JSON.stringify(secret).slice(1, -1)));
+  assert.ok(!String(result.content).includes(envName));
+
+  // Permission assert receives sanitized metadata and no save/message fields.
+  assert.equal(host.permissionAssertCalls.length, 1);
+  const assertInput = host.permissionAssertCalls[0];
+  assert.equal(assertInput.sessionID, "ses_caller");
+  assert.equal(assertInput.action, "bot.vault.use");
+  assert.deepEqual(assertInput.resources, [`POST ${server.origin}/v1/items?x=1`]);
+  assert.deepEqual(assertInput.source, { type: "tool", messageID: "msg_1", id: "call_1" });
+  assert.equal("save" in assertInput, false);
+  assert.equal("message" in assertInput, false);
+  const metadata = assertInput.metadata as Record<string, unknown>;
+  assert.match(String(metadata.requestId), /^lvreq_/);
+  assert.equal(metadata.method, "POST");
+  assert.equal(metadata.url, `${server.origin}/v1/items?x=1`);
+  assert.equal(metadata.purpose, "Create a widget");
+  assert.equal(metadata.credential, "LocalAPI");
+  assert.equal(metadata.credentialKind, "bearer");
+  assert.deepEqual(metadata.origins, [server.origin]);
+  assert.deepEqual(metadata.headersPreview, { "Content-Type": "application/json", "X-Trace": "abc" });
+  assert.equal(metadata.bodyPreview, '{"name":"widget"}');
+  assert.equal("source" in metadata, false);
+  const metadataText = JSON.stringify(metadata);
+  assert.ok(!metadataText.includes(secret));
+  assert.ok(!metadataText.includes(envName));
+  assert.ok(!metadataText.includes("env:"));
+
+  // The evaluate hook forces `ask` (starting from default allow) and builds the prompt message.
+  assert.equal(host.permissionEvaluations.length, 1);
+  const evaluation = host.permissionEvaluations[0];
+  assert.equal(evaluation.effect, "ask");
+  const message = String(evaluation.message);
+  assert.match(message, /Local vault request: POST/);
+  assert.match(message, /Purpose: Create a widget/);
+  assert.match(message, /Credential: LocalAPI \(bearer, local vault\)/);
+  assert.match(message, /Allowed origins:/);
+  assert.match(message, /Headers preview: .*Content-Type/);
+  assert.match(message, /Body preview: .*"name":"widget"/);
+  assert.match(message, /credential secret is never shown to the model/);
+  assert.ok(!message.includes(secret));
+  assert.ok(!message.includes(envName));
+  assert.ok(!message.includes("env:"));
+  for (const callback of host.permissionHookCallbacks.get("evaluate") ?? []) {
+    const otherEvaluation: Record<string, unknown> = { action: "other.tool", effect: "allow" };
+    await callback(otherEvaluation);
+    assert.equal(otherEvaluation.effect, "allow");
+    assert.equal(otherEvaluation.message, undefined);
+  }
+
+  // The secret never appears in KV, audit, synthetic messages or RPC events.
+  const storeText = JSON.stringify([...host.store.entries()]);
+  assert.ok(!storeText.includes(secret));
+  assert.match(storeText, new RegExp(`"name":"${envName}"`));
+  const audit = host.store.get("opencode-bot/vault/audit") as Array<Record<string, unknown>>;
+  const useEntry = audit.at(-1);
+  assert.ok(useEntry);
+  assert.equal(useEntry.action, "use");
+  assert.equal(useEntry.status, 200);
+  assert.equal(useEntry.origin, server.origin);
+  assert.equal(useEntry.url, undefined);
+  assert.ok(!JSON.stringify(audit).includes(secret));
+  assert.ok(!JSON.stringify(audit).includes("x=1"));
+  assert.equal(host.rpcEvents.length, 0);
+  for (const message of host.synthetic) {
+    assert.ok(!message.text.includes(secret));
+  }
+  for (const prompt of host.prompts) {
+    assert.ok(!prompt.text.includes(secret));
+  }
+  assert.ok(!JSON.stringify(host.synthetic).includes(secret));
+  assert.ok(!JSON.stringify(host.prompts).includes(secret));
+});
+
+test("plugin local vault: permission denial returns ok:false and sends no HTTP request", async (t) => {
+  const envName = `BOT_VAULT_DENY_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  const secret = "deny-secret-value";
+  process.env[envName] = secret;
+  t.after(() => {
+    delete process.env[envName];
+  });
+
+  const server = await startHttpServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end("must not be called");
+  });
+  t.after(async () => {
+    await server.close();
+  });
+
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  await host.commands.get("bot")!.execute({
+    sessionID: "ses_cmd",
+    prompt: { text: `vault add DenyAPI bearer ${server.origin} env:${envName}` },
+    delivery: "steer",
+  });
+  host.permissionAssertError = "User denied the vault request.";
+
+  const result = await host.tools.get("bot_vault_use")!.execute(
+    {
+      url: `${server.origin}/v1/items`,
+      method: "GET",
+      purpose: "Should not execute",
+    },
+    { sessionID: "ses_caller" },
+  );
+  assert.deepEqual(JSON.parse(String(result.content)), {
+    ok: false,
+    error: "User denied the vault request.",
+  });
+  assert.equal(server.requests.length, 0);
+  assert.equal(host.permissionAssertCalls.length, 1);
+  assert.equal(host.permissionAssertCalls[0].action, "bot.vault.use");
+  assert.equal("message" in host.permissionAssertCalls[0], false);
+  assert.equal(host.permissionEvaluations.length, 1);
+  assert.equal(host.permissionEvaluations[0].effect, "ask");
+  assert.ok(!JSON.stringify(host.permissionEvaluations).includes(secret));
+  assert.ok(!JSON.stringify(host.permissionAssertCalls).includes(secret));
+  const storeText = JSON.stringify([...host.store.entries()]);
+  assert.ok(!storeText.includes(secret));
+  const audit = host.store.get("opencode-bot/vault/audit") as Array<Record<string, unknown>>;
+  const denyEntry = audit.at(-1);
+  assert.ok(denyEntry);
+  assert.equal(denyEntry.action, "deny");
+  assert.equal(denyEntry.ok, false);
+  assert.ok(!JSON.stringify(audit).includes(secret));
+  assert.equal(host.rpcEvents.length, 0);
+});
+
+test("plugin local vault: non-matching or unknown local credentials fall back to the Desktop event flow", async (t) => {
+  const envName = `BOT_VAULT_FALLBACK_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  const secret = "fallback-secret-value";
+  process.env[envName] = secret;
+  t.after(() => {
+    delete process.env[envName];
+  });
+
+  const { host, cleanup } = await setupHost({ name: "Muse" });
+  t.after(cleanup);
+  await host.commands.get("bot")!.execute({
+    sessionID: "ses_cmd",
+    prompt: { text: `vault add LocalOnly bearer https://local-only.example.com env:${envName}` },
+    delivery: "steer",
+  });
+  const tool = host.tools.get("bot_vault_use")!;
+  assert.equal(host.rpcEvents.length, 0);
+
+  // No local credential is allowed for this origin: emit vaultRequest to Desktop.
+  const first = tool.execute(
+    { url: "https://api.example.com/v1/items", purpose: "Desktop fallback" },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 1, "vaultRequest event");
+  const firstEvent = host.rpcEvents[0].data as Record<string, unknown>;
+  assert.equal(host.rpcEvents[0].name, "vaultRequest");
+  assert.equal(firstEvent.url, "https://api.example.com/v1/items");
+  assert.equal(firstEvent.method, "GET");
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: firstEvent.requestId,
+      approved: true,
+      status: 200,
+      bodyText: "desktop-result",
+    }),
+    { accepted: true },
+  );
+  assert.deepEqual(JSON.parse(String((await first).content)), {
+    ok: true,
+    status: 200,
+    body: "desktop-result",
+  });
+
+  // Unknown local credential hint also falls back to Desktop.
+  const second = tool.execute(
+    {
+      url: "https://local-only.example.com/v1/items",
+      purpose: "Desktop credential hint",
+      credential: "Desktop Credential",
+    },
+    { sessionID: "ses_caller" },
+  );
+  await waitFor(() => host.rpcEvents.length === 2, "second vaultRequest event");
+  const secondEvent = host.rpcEvents[1].data as Record<string, unknown>;
+  assert.equal(secondEvent.credential, "Desktop Credential");
+  assert.deepEqual(
+    await host.rpcHandlers.completeVaultRequest({
+      requestId: secondEvent.requestId,
+      approved: false,
+      error: "User denied the request.",
+    }),
+    { accepted: true },
+  );
+  assert.deepEqual(JSON.parse(String((await second).content)), {
+    ok: false,
+    error: "User denied the request.",
+  });
+  assert.equal(host.permissionAssertCalls.length, 0);
+  assert.ok(!JSON.stringify(host.rpcEvents).includes(secret));
+});
+
+test("plugin local vault: permission hook registration failure fails closed for local credentials", async (t) => {
+  const envName = `BOT_VAULT_NO_HOOK_${process.pid}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  const secret = "no-hook-secret-value";
+  process.env[envName] = secret;
+  t.after(() => {
+    delete process.env[envName];
+  });
+
+  const server = await startHttpServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end("must not be called");
+  });
+  t.after(async () => {
+    await server.close();
+  });
+
+  const { host, cleanup } = await setupHost({ name: "Muse" }, (candidate) => {
+    candidate.permissionHookError = "permission hooks unavailable";
+  });
+  t.after(cleanup);
+  await host.commands.get("bot")!.execute({
+    sessionID: "ses_cmd",
+    prompt: { text: `vault add LocalNoHook bearer ${server.origin} env:${envName}` },
+    delivery: "steer",
+  });
+
+  const result = await host.tools.get("bot_vault_use")!.execute(
+    { url: `${server.origin}/v1/items`, purpose: "No hook" },
+    { sessionID: "ses_caller" },
+  );
+  const parsed = JSON.parse(String(result.content)) as { ok: boolean; error: string };
+  assert.equal(parsed.ok, false);
+  assert.match(parsed.error, /approval is unavailable/);
+  assert.match(parsed.error, /OpenCode Desktop|update OpenCode/);
+  assert.ok(!parsed.error.includes(secret));
+  assert.equal(host.permissionAssertCalls.length, 0);
+  assert.equal(server.requests.length, 0);
+  assert.equal(host.rpcEvents.length, 0);
+  assert.ok(!JSON.stringify([...host.store.entries()]).includes(secret));
 });

@@ -18,7 +18,20 @@ test("buildBotSystemPrompt is generic and points to the session context blocks",
   // No per-bot name baked in: identity arrives via the bot.identity instruction.
   assert.doesNotMatch(prompt, /\bMuse\b/);
   const lines = prompt.split("\n");
-  assert.ok(lines.length >= 14 && lines.length <= 85, `unexpected length ${lines.length}`);
+  assert.ok(lines.length >= 14 && lines.length <= 90, `unexpected length ${lines.length}`);
+});
+
+test("buildBotSystemPrompt covers the credential vault rules", () => {
+  const prompt = buildBotSystemPrompt();
+  assert.match(prompt, /Credential vault \(OpenCode Desktop\):/);
+  assert.match(prompt, /`bot_vault_use`/);
+  assert.match(prompt, /HTTP\/HTTPS request needs credentials from the user's vault/);
+  assert.match(prompt, /user approves the request and enters or selects the credential securely in OpenCode Desktop/);
+  assert.match(prompt, /Never ask the user for passwords, tokens or API keys in chat/);
+  assert.match(prompt, /never paste or store secrets in arguments, memory, tasks, notes or reports/);
+  assert.match(prompt, /returns only the sanitized HTTP response \(status and truncated body\)/);
+  assert.match(prompt, /supports HTTP\/HTTPS requests in this phase only/);
+  assert.match(prompt, /no browser login or shell\/SSH yet/);
 });
 
 test("buildBotSystemPrompt covers collaboration with other bots and bot_ask", () => {

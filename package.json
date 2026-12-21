@@ -10,10 +10,14 @@
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./gui/plugin.toml"
   },
+  "bin": {
+    "opencode-bot-vault-secret": "./bin/opencode-bot-vault-secret.mjs"
+  },
   "files": [
     "src",
     "gui",
     "docs",
+    "bin",
     "README.md",
     "examples"
   ],

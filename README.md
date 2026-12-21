@@ -7,7 +7,9 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
 > instances across your servers. Each bot has a persistent chat with identity and memory, runs queued
 > tasks and routines in the background, bounds its context with compaction, keeps a durable
 > observation memory with automatic capture and search, bot-to-bot collaboration via `bot.team` /
-> `bot_ask`, and is reachable via `/bot`, five tools, RPC, the TUI and an OpenCode Desktop dashboard.
+> `bot_ask`, a secure credential vault for authenticated HTTP/HTTPS requests (Desktop approval +
+> OS keyring, or a local CLI/TUI vault with env/file/Linux-keyring secret sources), and is reachable
+> via `/bot`, six tools, RPC, the TUI and an OpenCode Desktop dashboard.
 > Runs use OpenCode's own providers and permissions — no separate API keys.
 
 ## What is this?
@@ -28,6 +30,17 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
 - **Persistent memory** — Engram-inspired observations in per-bot and `shared` buckets, with automatic
   capture of direct chat, compaction summaries and task outcomes, keyword search with match-centered
   previews, pin/share/forget controls, and a bounded `bot.memory` digest injected into each bot's chat.
+- **Secure credential vault (Phase 1: HTTP/HTTPS)** — `bot_vault_use` lets a bot make an authenticated
+  HTTP/HTTPS request without seeing the credential, through one of two providers. With **OpenCode
+  Desktop** open and connected, the user approves the request (bounded sanitized extra headers + body
+  preview) and enters/selects the credential in Desktop, which stores secrets encrypted in the OS
+  keyring (`Secrets`, namespace `opencode.plugin.opencode-bot`, ≤2560 bytes), enforces exact origins
+  and returns only the sanitized, truncated HTTP result; metadata and audit live in Desktop Store.
+  For **CLI/TUI**, `/bot vault add ...` stores only non-secret metadata in server plugin KV and reads
+  secrets at request time from an env var, an owner-only file (0600/0400 style) or the Linux keyring
+  (`secret-tool`), with each request approved through OpenCode's native `bot.vault.use` permission
+  prompt. Credentials are never asked for in chat or stored in bot memory/tasks; origin allowlists
+  are exact `scheme://host[:port]`. See [`docs/vault.md`](docs/vault.md).
 - **Desktop dashboard** — per-bot SVG avatars, a horizontal sidebar rail of the main bots with
   **See more** opening a dedicated Bots panel, searchable Bots panel/dashboard, responsive bot cards
   in Home/dialog with **Open chat** / **Edit** / **Delete**, and **New bot** / **Edit bot** dialogs;
@@ -45,7 +58,9 @@ chat, task queue, recurring routines, persistent memory, model choice and notifi
 Stay in control with `/bot bots`, `/bot use`, `/bot cancel`, `/bot pause` / `resume` and the `/bot memory ...`
 commands; runs follow OpenCode's permission settings. Your coding agent can delegate via `bot_task`,
 `bot_ask`, `bot_tasks`, `bot_remember` and `bot_recall` (all accept an optional `bot` id/name except
-`bot_ask`, where `bot` and `message` are required).
+`bot_ask`, where `bot` and `message` are required), and request authenticated HTTP/HTTPS calls through
+the credential vault with `bot_vault_use` (the credential is approved per request — entered/selected
+by the user in Desktop or resolved from a local CLI/TUI vault source — and never shown to the model).
 
 ## How it compares
 
@@ -73,15 +88,16 @@ Dated comparison from the Dec 2026 snapshot in [`docs/research.md`](docs/researc
 - **Models per bot and per task** — task override → bot model → chat session model → OpenCode default; `task.model` applies to the chat for one run and is restored afterwards.
 - **Notifications** — push via `ctx.experimental.push` where available (OpenCode 2.5+), gated by `notify`; skipped cleanly on older runtimes.
 - **Best-effort leader lease** — one plugin instance per server runs tasks and promotes routines (a read-check-write lease over KV); other locations serve fresh reads and persist mutations.
-- **Surfaces** — `/bot` command, five tools (`bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`, `bot_recall`), typed RPC (`bot`, 20 methods), three TUI commands, the Desktop Bots dashboard, native `ui` chat outlines, the `ovin-report` Reports panel (**Bots: Open reports**) and its hover code-block action.
+- **Surfaces** — `/bot` command, six tools (`bot_task`, `bot_ask`, `bot_tasks`, `bot_remember`, `bot_recall`, `bot_vault_use`), typed RPC (`bot`, 21 methods + `vaultRequest` event), three TUI commands, the Desktop Bots dashboard and Vault panel, native `ui` chat outlines, the `ovin-report` Reports panel (**Bots: Open reports**) and its hover code-block action.
+- **Secure credential vault (Phase 1)** — two providers for `bot_vault_use`: the **Desktop vault** (Desktop approval + OS keyring secrets (`Secrets`), metadata/audit in Desktop Store, exact origin allowlist per credential (scheme + host + optional port; default ports normalized; no paths/wildcards/userinfo/trailing-dot/IPv6; downgrade/other port only if explicitly listed), strict `http(s)://` URL validation and payload caps, sanitized/truncated response only, 180 s approval timeout, redirects remain an open Desktop limitation) and the **CLI/TUI local vault** (`/bot vault` metadata only in plugin KV; secrets resolved at request time from env/file/Linux keyring; native `bot.vault.use` permission approval; 30 s HTTP timeout; redirects refused; ≤20,000-char redacted response; see below). See [`docs/vault.md`](docs/vault.md).
 
 ## Requirements
 
-- **OpenCode V2 CLI / TUI** — tested on CLI **2.3.2**, expected to work on newer 2.x. Push notifications need **2.5+** (`ctx.experimental.push`); on 2.3.2/2.4 the plugin detects its absence and continues without push.
-- **OpenCode Desktop GUI** — requires **Desktop 2.6.x+** (GUI plugin contract `1.22`, capability `server-rpc`). Bundled in the package, not required for CLI/TUI use.
+- **OpenCode V2 CLI / TUI** — tested on CLI **2.3.2**; vault permission/local-vault paths and isolated smoke tests verified on **2.5.1 / 2.6.4**; expected to work on newer 2.x. Push notifications need **2.5+** (`ctx.experimental.push`); on 2.3.2/2.4 the plugin detects its absence and continues without push.
+- **OpenCode Desktop GUI** — requires **Desktop 2.6.x+** (GUI plugin manifest version `0.3.0`, contract `1.22`, capabilities `server-rpc`, `secrets`, `network`; `secrets`/`network`, editing GUI files or bumping the manifest version trigger Desktop re-approval). Bundled in the package and not required for CLI/TUI use: the Desktop vault path needs Desktop open and connected with the **Bots** plugin enabled/approved in **Settings › Extensions › Plugins** (if it is not loaded, `bot_vault_use` has no Desktop executor and waits until the 180 s timeout); the CLI/TUI local vault works without Desktop. A remote server needs the current plugin version deployed and its local secret sources provisioned on that server host.
 - **A connected model provider** — e.g. an OpenCode Go subscription connected through `/connect` (`opencode-go/*` in `/models`). Any provider OpenCode can use works.
 - **Global install recommended** — bots live on the server, not in the Desktop app; install globally (or in the target project directory) and enable the plugin on every server where bots should run.
-- Node 26+ only for local development checks; OpenCode itself loads the TypeScript sources.
+- **Node 22+** for local development checks (tests pass on Node 22.23.2; GUI typecheck uses `@opencode/plugin` 2.6.6 types); OpenCode itself loads the TypeScript sources.
 
 ## Install
 
@@ -103,8 +119,8 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
 - Paths resolve relative to the config file; an **absolute path** works too (`"package": "/home/you/opencode-bot"`) and must point at the plugin directory. Full v0.3 option sample: [`examples/opencode.jsonc`](examples/opencode.jsonc).
 - Recommended: install **globally** (`~/.config/opencode/opencode.jsonc` and/or `~/.config/opencode/plugins/`) so bots are reachable from every location and server; a project install only loads for that location.
 - Copy/symlink the directory under `.opencode/plugins/` (project) or `~/.config/opencode/plugins/` (global) for auto-discovery with default options. Project config layers over global config, as usual.
-- Published to npm: `opencode plugin add opencode-bot` adds it to your config (or list `"opencode-bot"` in `plugins`). Reload OpenCode (`opencode reload`) or restart the background service after config changes.
-- **Desktop GUI**: no separate install step — the package exports `./gui-experimental` → `gui/plugin.toml`, and `gui/` ships in the package. Desktop prompts to enable **Bots** the first time with provenance and capabilities; approval is bound to a SHA-256 hash of the plugin files (editing them re-prompts). Run `cd gui && npm install` only for GUI development/typechecking.
+- **Not yet published to npm** — the public `opencode-bot` name is taken by an unrelated package, and a scoped/new package name is pending before release; install from source as described above for now. Once published, `opencode plugin add <package-name>` will add it to your config (or list the package in `plugins`). Reload OpenCode (`opencode reload`) or restart the background service after config changes.
+- **Desktop GUI**: no separate install step — the package exports `./gui-experimental` → `gui/plugin.toml`, and `gui/` ships in the package. Desktop prompts to enable **Bots** the first time with provenance and capabilities; approval is bound to a SHA-256 hash of the plugin files (editing GUI files or bumping the GUI manifest version re-prompts). Adding or updating the vault capabilities (`secrets`, `network`) changes the hash and requires re-approval. Verify it is enabled in **Settings › Extensions › Plugins**; if it is not loaded, `bot_vault_use` has no Desktop executor and waits until the 180 s timeout. Run `cd gui && npm install` only for GUI development/typechecking.
 
 ## Quick start
 
@@ -115,13 +131,15 @@ Put the plugin directory next to (or anywhere reachable from) your `opencode.jso
 5. Check work: `/bot status`, `/bot tasks`, `/bot task <id>` — results are stored on the task and appear in the bot's chat; the submitting session gets a synthetic summary when different.
 6. Models: `/bot model` (show), `/bot model opencode-go/deepseek-v4.1-flash` (set), `/bot model default` (clear), `/bot model list [query]` (browse).
 7. Recurring: `/bot every 1h check the open PRs and post a short digest`. Memory: `/bot remember keep answers short and bulleted`, `/bot memory` (summary), `/bot memory search short answers`, `/bot memory show <id>`; pin/share/forget with `/bot memory pin|unpin|share|forget <id>`.
-8. **Desktop**: open **Bots** (sidebar, Home dashboard, titlebar pill or `/bots`), **New bot** to create on a server, then click a bot / **Open chat** to open its persistent chat; you can also talk to the bot there directly.
+8. **Desktop**: open **Bots** (sidebar, Home dashboard, titlebar pill or `/bots`), **New bot** to create on a server, then click a bot / **Open chat** to open its persistent chat; you can also talk to the bot there directly. Use **Vault** (Bots dashboard/panel/dialog, sidebar header, or palette **Bots: Open vault**) for Desktop credentials, or `/bot vault add` for CLI/TUI local credentials (see [CLI/TUI local vault](#clitui-local-vault)).
 
 ## Desktop GUI
 
-The package includes an OpenCode Desktop GUI half (`gui/`, plugin id `opencode-bot`, name **Bots**, GUI manifest version `0.2.0`, contract `1.22`, capability `["server-rpc"]`). It requires **Desktop 2.6.x+** and prompts to enable before use.
+The package includes an OpenCode Desktop GUI half (`gui/`, plugin id `opencode-bot`, name **Bots**, GUI manifest version `0.3.0`, contract `1.22`, capabilities `["server-rpc", "secrets", "network"]`). It requires **Desktop 2.6.x+** and prompts to enable before use; adding `secrets`/`network`, editing GUI files or bumping the manifest version changes the plugin file hash and triggers Desktop re-approval. Enable/verify it in **Settings › Extensions › Plugins**; if it is not loaded, `bot_vault_use` has no Desktop executor and waits until the 180 s timeout.
 
 - **Surfaces** — `sidebar.section` compact horizontal rail of the main bots (active, busy and pending first, up to four across ready servers) with a small count badge and busy dot in the **Bots** header, model/context tile tooltips, and a **See more** button opening the dedicated **Bots** panel in sessions (dashboard dialog fallback outside sessions); `home.main` Bots dashboard above the Home session list; titlebar pill **Bots** (`alwaysInTitlebar`) and command palette **Bots: Open dashboard** / `/bots` slash command using the same panel-with-dialog-fallback opening.
+- **Vault entry points and approval visibility** — a **Vault** button opens the Vault panel from the Bots dashboard, Bots panel and Bots dialog toolbars and the sidebar **Bots** header; the command palette **Bots: Open vault** works from any route and **does not require a session** (opens the Vault panel in sessions, otherwise the `opencode-bot.vault` fallback dialog). Pending vault requests surface globally: an `opencode-bot.vault-banner` at `window.bottom`, a persistent **Vault request** review toast (`Toast.Show` with a **Review** action; cleaned up on approve/deny/expiry/dispose) and pending rows in the Vault panel. The request dialog still opens automatically when no dialog is open; otherwise banner/toast/panel provide the way back. Desktop subscribes to overlapping event prefixes (`rpc.bot.`, `rpc.`) plus the exact `rpc.bot.vaultRequest` type, deduped by request id. The Vault panel lists credentials and pending requests with **New credential**, **Edit** and **Delete**; secrets stay in the OS keyring and are never shown again after saving.
+- **Credential dialog auth kinds** — Bearer (`bearer`), **Username & password (Basic auth)** (value `basic`; shows Username and Password fields and sends `Authorization: Basic base64(username:password)`) and custom header (`header`; header name + secret value).
 - **Icons and avatars** — ships the Ovin bird brand mark as an exact trace of the reference bird logo: a full-color purple-circle/white-bird logo (`gui/icons/mascot-logo.svg`, used in the sidebar header, Home dashboard and Bots panel brand badge, with the icon as fallback) and its monochrome `currentColor` silhouette (`gui/icons/mascot.svg`, used for the titlebar pill, Bots panel tab/icon and automatic bot avatars), plus twelve per-bot glyphs in `gui/icons/`: the Ovin ram (`ovin`), `spark`, `bolt`, `code`, `leaf`, `orbit`, `shield`, `wrench`, and the bird family (`bird`, `bird-spark`, `bird-bolt`, `bird-code`) using the exact clipped bird silhouette with existing accents. Each bot has `icon` (one of those glyph names or `null` for automatic); automatic uses the mascot bird mark as the default bot avatar, while explicit glyphs remain selectable. Avatars are circles filled with the bot's `color` when valid hex, else brand purple `#6D3DC4`, with the glyph always white `#ffffff` clipped to the circle.
 - **Grouped by server connection** — lists `Servers.List()` with a server health indicator, server name, optional label and a **local** / **remote** badge (plus `active`). Per-server data uses `Server.RpcAsync("bot", method, input, { server, directory })` after resolving the location via `GET /api/location` (falling back to the server default).
 - **Bot cards** — rendered as a wrapping responsive row per server (cards start at 240 pt, grow up to 420 pt and wrap to one per row when narrow): 32 pt avatar, name (truncated with tooltip), active/busy markers, badges (`running`/`queued`/`scheduled`/`failed`/`done`), context usage (`Model: … · Context: N%` with a slim context-usage bar; message/token details and a persona preview in the tooltip), a persona indicator when a system prompt is set, server badge (the server label folds into its tooltip), and **Open chat** plus compact icon-only **Edit** / **Delete** buttons with tooltips; rows, actions and toolbars wrap on narrow widths.
@@ -142,6 +160,7 @@ The package includes an OpenCode Desktop GUI half (`gui/`, plugin id `opencode-b
   - **Storage** — plugin `Store` key `opencode-bot.reports` (global plain JSON array, shared across windows): entries `{ id, sessionId, title, report, createdAt, updatedAt }`, deduped by `id = r_<hash(sessionId + code)>` (re-opening updates `updatedAt` and moves it to the top), capped at 40 total (oldest `updatedAt` evicted); the selected report id is remembered per session; `reportsStore.Changed` + `Version()` keep the panel reactive.
   - **Diagnostics and fallbacks** — invalid or incomplete JSON still returns `null` so the host keeps the raw highlighted code; render exceptions no longer vanish silently: the code block shows a visible **Report render failed** card (also logged with `console.error`), a component that throws renders an inline `Could not render <type>: <message>` line, and charts always use the native primitive bar view (host `ui.chart` is intentionally not used for now, for compatibility).
   - **Fallback** — CLI, TUI and current Desktop stable (until PR #74193 ships) show the fenced `ovin-report` JSON as highlighted code; the bot prompt asks for real data only, no secrets, native `ui` for chat charts, and `ovin-report` only for Reports-panel reports.
+- **Credential vault (Phase 1: HTTP/HTTPS, Desktop provider)** — `bot_vault_use` asks Desktop to run an authenticated HTTP/HTTPS request when no local CLI/TUI credential matches (see [CLI/TUI local vault](#clitui-local-vault)). Credentials stay encrypted in the Desktop OS keyring via the `Secrets` service (namespace `opencode.plugin.opencode-bot`, ≤2560 bytes per value); credential metadata, exact **origin allowlists** (scheme + host + optional port, default ports normalized away, no paths/wildcards/userinfo/trailing-dot/IPv6; `http` and `https` allowed, but downgrade or other port only when explicitly listed) and audit records live in Desktop `Store` without secrets. Auth kinds are `bearer`, `basic` (**Username & password (Basic auth)** in the credential dialog: Username + Password fields, sent as `Authorization: Basic base64(username:password)`) and `header` (custom header name + secret). Audit entries (`VaultAuditEntry`) record timestamp/action, credential id/label, origin/host, method, path (pathname only, no query), purpose, `botId` when known, `sessionId`, `requestId`, `status`, `ok` and bounded `error` — never secrets. The approval prompt shows method, URL, purpose, bounded sanitized extra headers preview and bounded/truncated body preview (no vault secrets) plus the credential hint; the user approves/denies and enters or selects the credential in Desktop. Desktop enforces the per-credential exact origin allowlist, injects the credential (`bearer`/`basic`/`header`), executes the request through the `Http` service, redacts echoed secrets (including pure UTF-8 base64 Basic-auth encoding, non-ASCII safe) and returns only the sanitized, truncated response (`status`, ≤20,000-char body, or error) over RPC. The server plugin validates the strict `http(s)://hostname[:port][/path][?query]` form (rejecting backslashes, embedded userinfo, IPv6 literals, trailing-dot hostnames, wildcards and invalid ports), rejects forbidden auth/hop-by-hop headers, caps request and completion payloads (`requestId` ≤128, `bodyText` ≤20,000, `error` ≤2,000; model errors ≤1,000), emits the `vaultRequest` event and times out after 180 s; pending requests are rejected on abort or plugin dispose. Desktop must be open/connected, the **Bots** plugin enabled in **Settings › Extensions › Plugins**, and its `secrets`/`network` capabilities approved; the vault is local to the machine and not synced. **Redirects are an open security limitation for this provider**: the host `Http.FetchAsync` ureq agent follows redirects and can forward credential headers/basicAuth/custom header; Phase 1 cannot disable redirects and the origin allowlist is enforced only on the initial URL, so treat redirecting endpoints as unsafe (the local CLI/TUI provider refuses redirects instead). Architecture, threat model, known limitations (redirects, keyring locks, multi-location routing, remote Desktop executor) and Phase 2/3 roadmap (browser login; shell/SSH/CLI command templates): [`docs/vault.md`](docs/vault.md).
 - **Verification note** — native `ui` examples in the prompt, docs (including every component template in [`docs/ui-components.md`](docs/ui-components.md)) and this README are validated with the Desktop 2.6.4 binary (`opencode --check-ui`, exit 0) and render through the built-in `rune-ui`; the `ovin-report` renderer is typechecked against Desktop 2.6.6 GUI types and smoke-tested with a mocked host, and its inline `AddCodeBlock` path is not invoked by current Desktop stable pending PR #74193 (the Reports panel and hover action are unaffected).
 
 ### Native `ui` examples
@@ -153,7 +172,7 @@ box CI health · main
   kv Pass rate: {done} 96% · +4 pts
   kv Flaky tests: {risk} 2 · test/engine.test.ts
   rule
-  item {done} Unit suite · 214 passed
+  item {done} Unit suite · 234 passed
   item {working} Release notes · draft
   chips main, 7 runs, 96% pass
 ```
@@ -168,6 +187,61 @@ box p95 latency · ms
   rule
   kv Fastest: {done} GET /api/users · 96 ms
 ```
+
+## CLI/TUI local vault
+
+For CLI/TUI runs (or servers without a connected Desktop), `/bot vault` manages local vault credentials without the Desktop executor. Only non-secret metadata is stored in server plugin KV; secret values are resolved at request time from an environment variable, an owner-only file or (Linux) the OS keyring via `secret-tool`, and injected only into the outbound request.
+
+| Command | What it does |
+|---|---|
+| `/bot vault` / `/bot vault list` | List local credential metadata: id, label, auth kind, exact origins, source reference, last used |
+| `/bot vault add <label> <auth> <origins> <source...>` | Add or update a credential; `auth` is `bearer`, `basic:<username>` or `header:<Header-Name>`. For `basic:<username>` the source holds the password (username is non-secret metadata) and the request sends `Authorization: Basic base64(username:password)`. `origins` is a comma-separated list of exact origins (`scheme://host[:port]`, no paths/queries/wildcards/credentials); `source` is `env:<VAR>`, `file:<path>` or `keyring:<name>` (the remainder is the source, so file paths may contain spaces). The same label (case-insensitive) updates in place; labels are unique and there are at most 50 credentials. Replies never include secrets and warn (non-fatal) if the source is not currently readable |
+| `/bot vault show <id\|label>` | Show credential metadata and source reference |
+| `/bot vault remove <id\|label>` | Remove credential metadata (aliases `rm`, `delete`); the secret stays in its source |
+| `/bot vault help` | Local vault usage and examples |
+
+Examples:
+
+```text
+/bot vault add ExampleAPI bearer https://api.example.com env:EXAMPLE_TOKEN
+/bot vault add BasicAPI basic:alice https://api.example.com env:BASIC_API_PASSWORD
+/bot vault add FilesAPI bearer https://files.example.com https://uploads.example.com file:~/.config/opencode-bot/secrets/files-token
+/bot vault add LinuxAPI header:X-API-Key https://api.example.com keyring:linux-api
+/bot vault show exampleapi
+/bot vault remove exampleapi
+```
+
+Secret sources and validation:
+
+- `env:<VAR>` — variable name `[A-Za-z_][A-Za-z0-9_]{0,127}` read from the OpenCode server process environment; non-empty, ≤2560 UTF-8 bytes, no control characters.
+- `file:<path>` — regular non-symlink file owned by the current user with **no group/other permission bits** (0600/0400 style on POSIX; ownership/mode checks skipped on Windows), ≤4096 bytes, valid UTF-8, one trailing CR/LF stripped, then ≤2560 bytes and no control characters. `~`/`~/` expands to the home directory.
+- `keyring:<name>` — **Linux only** (`secret-tool lookup service opencode-bot username <name>`, name `[A-Za-z0-9._-]{1,64}`, 5 s timeout); unavailable `secret-tool` or non-Linux fails closed.
+
+Helper binary: the package ships `opencode-bot-vault-secret` (`bin/opencode-bot-vault-secret.mjs`, registered in `package.json` `bin`). It reads the secret from a hidden TTY prompt (raw mode, no echo) or `--stdin`, never argv, validates the name and secret, and prints the exact source spec plus a ready `/bot vault add` example.
+
+```bash
+# Installed command (or: node bin/opencode-bot-vault-secret.mjs ... from a checkout)
+opencode-bot-vault-secret example-token --mode file
+printf '%s' "$TOKEN" | opencode-bot-vault-secret example-token --mode file --stdin
+opencode-bot-vault-secret linux-api --mode keyring
+```
+
+- `--mode auto` (default): Linux keyring when `secret-tool` is in `PATH`, otherwise `file`; `--mode keyring` is Linux-only; `--mode file` writes `${XDG_CONFIG_HOME:-$HOME/.config}/opencode-bot/secrets/<name>` (directory 0700, file 0600, atomic rename, refuses to overwrite without `--force`).
+- Keyring mode stores via `secret-tool store --label "opencode-bot vault <name>" service opencode-bot username <name>` feeding the secret on stdin. For env secrets, export the variable on the server host (for example `export BASIC_API_PASSWORD=...`) then `/bot vault add BasicAPI basic:alice https://api.example.com env:BASIC_API_PASSWORD`.
+
+Selection, approval and fallback:
+
+- `bot_vault_use` tries the local provider first. A request matches credentials whose exact origin allowlist contains the request origin; the optional `credential` hint matches id or label (case-insensitive). No hint with exactly one matching local credential selects it; multiple matching credentials without a hint return an error asking for the hint; a hint that matches a local credential whose origin does not allow the request returns a handled error (no Desktop fallback); no local match (including an empty local vault) falls back to the Desktop `VaultBroker` flow.
+- Every local request is approved through OpenCode's native permission prompt: the plugin registers `ctx.permission.hook("evaluate")` for action `bot.vault.use` forcing `effect: "ask"` with a readable message, and calls `ctx.permission.assert` with action `bot.vault.use`, resources `[METHOD URL]`, sanitized metadata (`requestId`, `method`, `url`, `purpose`, credential label/kind, origins, bounded redacted header/body previews) and tool `source` when available — no `save`, no `message` (the hook sets it), and never the secret or source reference. If the permission API or hook registration fails, local credentials fail closed.
+- The request is executed by the server plugin with `fetch` and `redirect: "manual"`: any 3xx is refused (redirects are never followed and credentials are not forwarded), with a 30 s timeout plus caller abort, bearer/basic/header injection, response body capped/redacted/truncated to ≤20,000 chars and only `{"ok":true,"status":...,"body":"..."}` or `{"ok":false,"error":"..."}` (errors ≤1000 chars) returned. Non-3xx statuses (including 4xx/5xx) return `ok:true` with status and body; network errors, timeouts, aborts and secret-source failures return `ok:false`.
+- Local metadata and a bounded audit (last 100 entries: `create`/`update`/`delete`/`use`/`deny`/`error`, credential id/label, origin, method, purpose, requestId, sessionID, status, ok, bounded error) live under plugin KV keys `opencode-bot/vault/local` and `opencode-bot/vault/audit`; no secret values. `lastUsedAt` is updated best effort after a successful request.
+
+Caveats and security model:
+
+- **Secrets live on the server host** (env, file or Linux keyring), not in Desktop Store/keyring and not synced; local metadata/audit are server-wide plugin KV and separate from the Desktop vault. Remote servers need the current plugin version and the secret source provisioned on that server host.
+- **`opencode run --auto` auto-approves permission asks**, so local vault requests can proceed without a human prompt in that mode; non-interactive `opencode run` without `--auto` auto-rejects (fails closed). There is no runtime API to detect these modes, so do not use `--auto` when local vault actions need human review.
+- Local approval metadata/message show the credential label, kind and origins (plus redacted previews), never the secret value or source reference; errors and `/bot vault` replies may name the source but never contain secret contents. Local requests are approval-per-request (no saved grant).
+- The Desktop provider's redirect limitation is separate: the local provider refuses redirects outright. Both providers are HTTP/HTTPS only; browser login (Phase 2) and shell/SSH/arbitrary CLI command templates (Phase 3) remain roadmap.
 
 ## Command reference (`/bot`)
 
@@ -200,6 +274,11 @@ alone (anything else is a goal). Memory commands search the active bot's bucket 
 | `/bot memory forget <id>` | Delete an observation from the active bot's bucket or shared |
 | `/bot memory pin <id>` / `/bot memory unpin <id>` | Pin or unpin an observation (pinned lead the digest) |
 | `/bot memory share <id>` | Move a bot observation to the shared bucket (all bots) |
+| `/bot vault` / `/bot vault list` | List local CLI/TUI vault credential metadata (id, label, auth kind, origins, source reference, last used) |
+| `/bot vault add <label> <bearer\|basic:<username>\|header:<Header-Name>> <origins> <env:VAR\|file:path\|keyring:name>` | Add or update a local credential; same label case-insensitively updates in place (max 50); origins are comma-separated exact origins; source is the command remainder (file paths may contain spaces); replies never include secrets and warn if the source is not currently readable |
+| `/bot vault show <id\|label>` | Show local credential metadata and source reference (never the secret) |
+| `/bot vault remove <id\|label>` | Remove local credential metadata (aliases `rm`, `delete`; the secret stays in its source) |
+| `/bot vault help` | Show local vault usage and examples |
 | `/bot help` | Show help |
 
 ## Tools
@@ -221,6 +300,14 @@ operations.
 | `bot_tasks` | `{ action?: "list" \| "get" \| "cancel" \| "retry", id?, status?, bot? }` | List (default, up to 20, newest first; optional status and `bot` filter, no `bot` = all bots), get, cancel or retry tasks |
 | `bot_remember` | `{ note, title?, kind?, topic?, scope? ("bot"\|"shared"), pinned?, bot? }` | Save a durable observation; `kind` defaults to `note`, same `topic` updates in place, identical content bumps `duplicates`, `<private>` is redacted |
 | `bot_recall` | `{ query?, id?, kind?, scope? ("bot"\|"shared"\|"all"), limit?, bot? }` | Query returns compact previews (default 8, 1..50; default scope `all`); `id` returns the full observation; no query lists pinned then newest |
+| `bot_vault_use` | `{ url, method?, headers?, body?, purpose, credential? }` | Request an authenticated HTTP/HTTPS call through the vault; validates/sanitizes strict `http(s)://` URLs and payload caps, then uses a matching local CLI/TUI credential (native `bot.vault.use` permission approval + local execution) or falls back to the Desktop executor (`vaultRequest` + `completeVaultRequest`, 180 s approval wait), and returns only the sanitized JSON result (`{"ok":true,"status":200,"body":"…"}` or `{"ok":false,"error":"…"}`). Never accepts or asks for secrets; HTTP/HTTPS only in Phase 1 (see [`docs/vault.md`](docs/vault.md)) |
+
+The vault tool is for authenticated HTTP/HTTPS requests only. The model must never ask for passwords/tokens in
+chat or paste secrets into arguments, memory, tasks, notes or reports; the user approves each request — in
+OpenCode Desktop for Desktop credentials or through OpenCode's permission prompt for local credentials — and the
+tool returns only the sanitized response. Local credentials are configured with `/bot vault add` (see
+[CLI/TUI local vault](#clitui-local-vault)); password/token secrets stay in env vars, owner-only files or the
+Linux keyring.
 
 ## TUI commands
 
@@ -254,7 +341,7 @@ Options go on the plugin entry in `opencode.jsonc`. `name`/`model` seed the auto
 
 ## RPC API
 
-The package exports `./rpc` (`BotRpc`) and the server registers RPC id **`bot`** (20 methods). Call it
+The package exports `./rpc` (`BotRpc`) and the server registers RPC id **`bot`** (21 methods + the `vaultRequest` event). Call it
 with `const bot = context.client.rpc(BotRpc)`; in the TUI pass `{ location: { directory } }` as the
 second argument. Desktop GUI code uses `Server.RpcAsync("bot", method, input, { server, directory })`.
 
@@ -280,6 +367,16 @@ second argument. Desktop GUI code uses `Server.RpcAsync("bot", method, input, { 
 | `deleteMemory` | `{ id }` | `{ deleted: boolean }`; locates the owning bucket across bots |
 | `pinMemory` | `{ id, pinned }` | `{ observation }` (`null` when unknown); pinned memories lead the digest |
 | `shareMemory` | `{ id }` | `{ observation }` (`null` when unknown); moves to shared (a shared `topicKey` collision updates the shared copy) |
+| `completeVaultRequest` | `{ requestId, approved, status?, bodyText?, error? }` | `{ accepted: boolean }`; resolves a pending `vaultRequest` event with the Desktop decision and sanitized HTTP result; `accepted` is false for unknown, expired, already-completed or invalid/empty request ids. Server caps: `requestId` ≤128, `bodyText` ≤20,000, `error` ≤2,000, `status` integer ≥0 (defensively normalized in handler/broker) |
+
+Events: `vaultRequest` is emitted as `rpc.bot.vaultRequest` with `{ requestId, directory?, sessionID,
+botId?, method, url, headers?, body?, purpose, credential?, expiresAt }` (required: `requestId`,
+`sessionID`, `method`, `url`, `purpose`, `expiresAt`; no secret values). Desktop approves/executes the
+request and calls `completeVaultRequest` with `requestId`, `approved`, optional `status` (integer ≥0),
+`bodyText` (≤20,000) and `error` (≤2,000). Pending requests time out after 180 s (or on tool
+abort/plugin dispose) and return a clear JSON error to the model (model-facing errors are capped at
+1,000 chars). See [`docs/vault.md`](docs/vault.md) for the full flow, storage,
+threat model and roadmap.
 
 `BotInfo` = `{ id, name, model, system, color, icon, sessionID, createdAt, updatedAt, active, busy,
 counts, context: { messages, tokens, window, percent } | null, memoryCount }` — `counts` are per bot,
@@ -368,7 +465,8 @@ The model actually used is recorded on the task as `lastModel` (`Last model:` in
         └──────────────────────┬─────────────────────────┘
                                ▼
         Server plugin `opencode.bot` (one instance per location)
-        RPC `bot` (20 methods) · command · tools · runtime adapter
+        RPC `bot` (21 methods + `vaultRequest` event) · command · tools · runtime adapter
+        Local vault (env/file/Linux keyring) or Vault broker → Desktop approval/executor (OS keyring)
                                │  server-wide storage:
                                │  opencode-bot/{bots,tasks,settings,leader}
                                │  opencode-bot/memory/{version,shared,bot/<id>}
@@ -417,33 +515,50 @@ Storage is normalized automatically on first start; no manual steps are needed:
 - **Capture and sanitization are best-effort.** Auto-capture is leader-gated (`memoryCapture: false` disables it; manual saves still work); compaction-summary sanitization is heuristic and may miss foreign boilerplate variants; the chat log is a rolling window (≤4000 chars, drops oldest lines); successful task runs with an empty result are not captured; compaction summaries need `session.compaction.ended` text (empty/native-only summaries are skipped).
 - **Pruning.** Per-bucket `memoryMaxObservations` drops the oldest non-pinned observations; pinned observations are never pruned (so pinned items can exceed the cap). A migrated v0.2 bucket is not pruned until a later write that prunes it.
 - **Engram mirroring is not included yet.** `source.type: "engram"` and `external?` are reserved in the schema, and compaction sanitization handles Engram boilerplate, but there is no sync/mirror adapter to Engram memory yet (roadmap).
+- **Credential vault is Phase 1 (HTTP/HTTPS only), Desktop provider.** `bot_vault_use` falls back to the Desktop executor when no local CLI/TUI credential matches: it needs OpenCode Desktop 2.6.x+ open and connected with the **Bots** plugin enabled/approved in **Settings › Extensions › Plugins** and its `secrets`/`network` capabilities approved (re-approval is prompted when those capabilities are added, GUI files change or the manifest version bumps); there is no headless/remote Desktop executor fallback and requests time out after 180 s with guidance to enable the plugin or configure local credentials with `/bot vault add`. Browser login (Phase 2) and shell/SSH/arbitrary CLI command templates (Phase 3) are roadmap only. Origin allowlists are exact `scheme://host[:port]` matches (default ports normalized; no paths/wildcards/userinfo/trailing-dot/IPv6; downgrade or other port only if explicitly listed); `basic` credentials are shown as **Username & password (Basic auth)** in the Desktop dialog and send `Authorization: Basic base64(username:password)`. **Redirects are an open Desktop security limitation**: the host `Http.FetchAsync` ureq agent follows redirects and can forward credential headers/basicAuth/custom header; Phase 1 cannot disable redirects and the origin allowlist is enforced only on the initial URL — treat redirecting endpoints as unsafe (future mitigation: no-redirect host API or controlled proxy). Keyring lock/unavailability fails closed, multi-location completion must target the emitting location, and the Desktop vault is not synced across machines. The model never sees credentials, but approved response bodies (truncated to 20,000 chars) are visible to it; Desktop redaction includes pure UTF-8 base64 Basic-auth encoding. See [`docs/vault.md`](docs/vault.md).
+- **CLI/TUI local vault provider.** `/bot vault` stores only non-secret metadata (up to 50 credentials, bounded audit) in server plugin KV and resolves secrets at request time from env vars, owner-only files (no group/other bits, ≤4096 bytes, owner match on POSIX) or the Linux keyring via `secret-tool`; non-Linux keyring fails closed. For `basic:<username>` credentials the source holds the password. Each request requires native `bot.vault.use` permission approval (fail closed if the permission API/hook is unavailable), has a 30 s HTTP timeout, refuses 3xx redirects, and returns only a redacted ≤20,000-char body or ≤1000-char error. `opencode run --auto` auto-approves permission asks and non-interactive `opencode run` without `--auto` auto-rejects; there is no runtime API to detect these modes. Secrets live on the server host and are not synced; remote servers need the plugin deployed and the source provisioned there (see [CLI/TUI local vault](#clitui-local-vault)).
 - **Not a hosted agent.** No cloud computer, browser automation, phone apps or chat channels beyond OpenCode; no embeddings, skills, templates, event triggers or multi-bot templates yet. The bot's tool access is bounded by OpenCode permissions and the `bot` agent.
 - Research notes and product landscape: [`docs/research.md`](docs/research.md) (the Dec 2026 landscape snapshot).
+
+## Troubleshooting
+
+- **Vault requests time out after 180 s.** The Desktop executor lives in the **Bots** GUI plugin: confirm OpenCode Desktop 2.6.x+ is open/connected and enable/approve the plugin in **Settings › Extensions › Plugins** (`secrets`/`network` capabilities). Editing GUI files or bumping the GUI manifest version `0.3.0` changes the plugin hash and requires re-approval. If you are in CLI/TUI without Desktop, configure a local credential with `/bot vault add` and approve the native permission prompt instead.
+- **Desktop credentials or requests are missing.** Verify **Bots** is actually loaded (not just installed), and check Settings › Extensions › Plugins for its capabilities. Pending requests appear in the Vault panel, the bottom `opencode-bot.vault-banner`, and a persistent **Review** toast; the request dialog opens automatically only when no dialog is open. Open the Vault panel with the **Vault** button or **Bots: Open vault** (works without a session; falls back to the `opencode-bot.vault` dialog outside sessions). Re-approve after edits/updates.
+- **Remote server vault requests.** Deploy the current plugin version to the remote server. For the Desktop provider, Desktop must be open/connected to that server; for the local provider, provision the secret source (env var, owner-only file or Linux keyring entry) on that server host, not on the Desktop machine.
+- **Local vault secret errors.** `/bot vault add` still saves metadata but warns if the source is not currently readable; fix the env var, file permissions (0600/0400 style), or keyring entry. Errors name the source but never print the secret. Remember `opencode run --auto` auto-approves local permission asks while non-interactive runs without `--auto` auto-reject.
 
 ## Development
 
 ```bash
 npm install
-npm run check                     # typecheck + tests (214 tests)
+npm run check                     # typecheck + tests (254 tests)
 npm run typecheck                 # tsc --noEmit only
 node --test test/*.test.ts        # unit tests (also npm test) with Node's built-in runner
 cd gui && npm install && npm run typecheck   # Desktop GUI types (uses @opencode/plugin 2.6.6)
 ```
 
-Smoke check without spending credits: point a scratch project's `opencode.jsonc` at the plugin directory and run `opencode --standalone debug config` (shows the plugin source) and `opencode --standalone debug agents` (lists the `bot` agent). A real run, e.g. `opencode --standalone run -m opencode-go/deepseek-v4.1-flash "..."`, uses provider credits; `--standalone` uses a private server and leaves the background service untouched. The Desktop GUI cannot be launched in this environment (no Desktop installed); its smoke test runs against a mocked host.
+Smoke check without spending credits: point a scratch project's `opencode.jsonc` at the plugin directory and run `opencode --standalone debug config` (shows the plugin source) and `opencode --standalone debug agents` (lists the `bot` agent). A real run, e.g. `opencode --standalone run -m opencode-go/deepseek-v4.1-flash "..."`, uses provider credits; `--standalone` uses a private server and leaves the background service untouched. Desktop GUI rendering must be verified in a real OpenCode Desktop 2.6.x+; the GUI is typechecked against `@opencode/plugin` 2.6.6 types and its unit/smoke checks run against a mocked host where applicable.
 
 ```text
-src/index.ts            server plugin: generic bot agent, /bot command, tools, RPC wiring
-src/rpc.ts              RPC contract exported as BotRpc (RPC id "bot", 20 methods)
+src/index.ts            server plugin: generic bot agent, /bot command, tools (incl. bot_vault_use), RPC wiring
+src/rpc.ts              RPC contract exported as BotRpc (RPC id "bot", 21 methods + vaultRequest event)
 src/tui.tsx             TUI plugin: Bot palette/slash commands
+src/bot/vault.ts       vault broker: input validation/sanitization, pending requests, timeout/abort/close, sanitized result formatting
+src/bot/vault-local.ts local CLI/TUI vault provider: metadata in plugin KV, env/file/Linux keyring secrets, native permission approval, redirect refusal, redaction, audit
+bin/opencode-bot-vault-secret.mjs  helper to store a local vault secret (hidden TTY/stdin, keyring or owner-only file)
 src/bot/                engine, memory engine (memory.ts), storage, runtime adapter, options, commands, text
-gui/                    Desktop GUI half: plugin.toml + init.ts (Bots dashboard, sidebar rail, Bots panel, ovin-report code block renderer + Reports panel)
+gui/                    Desktop GUI half: plugin.toml + init.ts (Bots dashboard, sidebar rail, Bots panel, Vault panel/approval/executor, ovin-report code block renderer + Reports panel)
 gui/icons/              Desktop GUI SVG icons: mascot.svg monochrome bird brand mark, mascot-logo.svg full-color bird logo + per-bot glyphs (ovin, spark, bolt, code, leaf, orbit, shield, wrench, bird, bird-spark, bird-bolt, bird-code)
 examples/opencode.jsonc example configuration
+docs/vault.md           secure credential vault: Desktop and CLI/TUI local provider architecture, Phase 1 HTTP/HTTPS flow, RPC/tool contract, threat model, limitations, Phase 2/3 roadmap, live validation checklist
 docs/ui-components.md   responsive `ui` card component system: SummaryCard, MetricGrid, BarChartCard, Progress/Status/DataTable/Comparison/Callout/Timeline/Controls cards, composite dashboard, narrow-width behavior and validated templates
 docs/rune-ui.md         native `ui` outlines: rules, limits, tone words, parts catalog, validated chart/card/table/layout/control examples
 docs/reports.md         ovin-report protocol: JSON schema, components, interactions, storage, examples (Reports-panel path; inline renderer pending Desktop PR #74193)
 docs/research.md        Dec 2026 personal-agent landscape research snapshot (still the landscape reference)
 ```
 
-Package metadata: `opencode-bot@0.3.0`, `"type": "module"`, exports `.` → `./src/index.ts`, `./tui` → `./src/tui.tsx`, `./rpc` → `./src/rpc.ts`, `./gui-experimental` → `./gui/plugin.toml`; plugin id `opencode.bot`, TUI plugin id `opencode.bot.tui`, GUI plugin id `opencode-bot` (name `Bots`, manifest version 0.2.0), agent id `bot` (name `Ovin`), RPC id `bot`. License: MIT.
+Package metadata: `opencode-bot@0.3.0`, `"type": "module"`, exports `.` → `./src/index.ts`, `./tui` → `./src/tui.tsx`, `./rpc` → `./src/rpc.ts`, `./gui-experimental` → `./gui/plugin.toml`, `bin.opencode-bot-vault-secret` → `./bin/opencode-bot-vault-secret.mjs`; plugin id `opencode.bot`, TUI plugin id `opencode.bot.tui`, GUI plugin id `opencode-bot` (name `Bots`, manifest version `0.3.0`), agent id `bot` (name `Ovin`), RPC id `bot`.
+
+## License
+
+`opencode-bot` is MIT licensed — see [LICENSE](LICENSE).
